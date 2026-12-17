@@ -316,7 +316,7 @@ func (c *CDCIterator) getRecMap(item map[string]stypes.AttributeValue) map[strin
 		case *stypes.AttributeValueMemberM:
 			stringMap[k] = c.getRecMap(v.Value)
 		case *stypes.AttributeValueMemberL:
-			var list []interface{}
+			var list []interface{} //nolint:prealloc // keeps nil for an empty list, the encoding released versions emit
 			for _, listItem := range v.Value {
 				list = append(list, c.getRecMap(map[string]stypes.AttributeValue{"": listItem})[""])
 			}
