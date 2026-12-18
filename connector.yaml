@@ -24,7 +24,7 @@ specification:
 
     > **Note:** Make sure to create the destination table before running the pipeline, the table needs to have the same
     schema as the records that will be sent into it, either from the source, or from a processor.
-  version: v0.4.0
+  version: v0.4.4
   author: Meroxa, Inc.
   source:
     parameters:

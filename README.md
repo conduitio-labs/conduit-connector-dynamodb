@@ -49,6 +49,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "dynamodb"
+        type: source
         settings:
           # AWS region.
           # Type: string
@@ -166,6 +167,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "dynamodb"
+        type: destination
         settings:
           # AWS region.
           # Type: string
