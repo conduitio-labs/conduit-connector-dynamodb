@@ -16,7 +16,10 @@ package dynamodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -166,15 +169,48 @@ func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValu
 	return item, nil
 }
 
+// ErrNumberNotRepresentable is the code of a record that holds a float
+// DynamoDB cannot store exactly: NaN, an infinity, or a value outside
+// DynamoDB's number range (magnitude from 1E-130 to below 1E+126).
+var ErrNumberNotRepresentable = errors.New("dynamodb.destination.number_not_representable")
+
+// numberAttribute renders a float as a DynamoDB number with the shortest
+// decimal that reads back as the same float (strconv precision -1), so no
+// digit is lost or invented. Invariant 6: a value DynamoDB cannot hold
+// exactly is refused, never rounded. The error names neither the value nor
+// the record's data; the caller adds the field path.
+//
+// The 'f' format (plain decimal, no exponent) is what AWS's own marshaller
+// sends: aws-sdk-go-v2/feature/dynamodb/attributevalue encode.go:768,
+// strconv.FormatFloat(f, 'f', -1, bitSize). The range is DynamoDB's
+// documented number range (1E-130 to 9.99...E+125), which DynamoDB Local
+// enforces too. -0 is stored as 0: DynamoDB has no negative zero.
+func numberAttribute(f float64, bitSize int) (types.AttributeValue, error) {
+	// guard: number-range tests=TestConvertToAttributeValue_FloatsRefused
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, fmt.Errorf("%w: NaN and infinities are not DynamoDB numbers", ErrNumberNotRepresentable)
+	}
+
+	if a := math.Abs(f); a != 0 && (a < 1e-130 || a >= 1e126) {
+		return nil, fmt.Errorf("%w: the magnitude is outside DynamoDB's number range (1E-130 to below 1E+126)",
+			ErrNumberNotRepresentable)
+	}
+
+	return &types.AttributeValueMemberN{Value: strconv.FormatFloat(f, 'f', -1, bitSize)}, nil
+}
+
 // convertToAttributeValue converts interface{} to a DynamoDB AttributeValue.
 func convertToAttributeValue(value interface{}) (types.AttributeValue, error) {
 	switch v := value.(type) {
 	case string:
 		return &types.AttributeValueMemberS{Value: v}, nil
-	case int, int32, int64:
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return &types.AttributeValueMemberN{Value: fmt.Sprintf("%d", v)}, nil
-	case float32, float64:
-		return &types.AttributeValueMemberN{Value: fmt.Sprintf("%f", v)}, nil
+	// guard: exact-float tests=TestConvertToAttributeValue_FloatsExact
+	case float32:
+		return numberAttribute(float64(v), 32)
+	case float64:
+		return numberAttribute(v, 64)
 	case bool:
 		return &types.AttributeValueMemberBOOL{Value: v}, nil
 	case []byte:
@@ -184,7 +220,7 @@ func convertToAttributeValue(value interface{}) (types.AttributeValue, error) {
 		for i, item := range v {
 			attrValue, err := convertToAttributeValue(item)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("[%d]: %w", i, err)
 			}
 			listAttr[i] = attrValue
 		}
@@ -194,7 +230,7 @@ func convertToAttributeValue(value interface{}) (types.AttributeValue, error) {
 		for key, val := range v {
 			attrValue, err := convertToAttributeValue(val)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s: %w", key, err)
 			}
 			mapAttr[key] = attrValue
 		}
