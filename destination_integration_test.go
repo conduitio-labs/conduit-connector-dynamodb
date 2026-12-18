@@ -17,6 +17,7 @@ package dynamodb
 import (
 	"context"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -156,4 +157,44 @@ func prepareDestinationIntegrationTest(ctx context.Context, t *testing.T) (*dyna
 	})
 
 	return client, cfg
+}
+
+// Floats reach DynamoDB with every digit: a value read back is the value
+// written (1e-7 used to be stored as 0), and a key float addresses its own
+// item.
+func TestDestination_FloatsRoundTrip(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	client, cfg := prepareDestinationIntegrationTest(ctx, t)
+	dest := &Destination{}
+	defer func() { is.NoErr(dest.Teardown(ctx)) }()
+
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, dest.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(dest.Open(ctx))
+
+	vals := []float64{1e-7, 0.1234567, 123456.78901234, -2.5e-100}
+	for i, v := range vals {
+		_, err := dest.Write(ctx, []opencdc.Record{{
+			Operation: opencdc.OperationCreate,
+			Key:       opencdc.StructuredData{"pkey": "floats", "skey": i},
+			Payload:   opencdc.Change{After: opencdc.StructuredData{"pkey": "floats", "skey": i, "v": v}},
+		}})
+		is.NoErr(err)
+
+		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: aws.String(cfg["table"]),
+			Key: map[string]types.AttributeValue{
+				"pkey": &types.AttributeValueMemberS{Value: "floats"},
+				"skey": &types.AttributeValueMemberN{Value: strconv.Itoa(i)},
+			},
+		})
+		is.NoErr(err)
+
+		got, err := strconv.ParseFloat(out.Item["v"].(*types.AttributeValueMemberN).Value, 64)
+		is.NoErr(err)
+		if got != v {
+			t.Errorf("wrote %v, DynamoDB holds %v", v, got)
+		}
+	}
 }
