@@ -162,7 +162,7 @@ func (s *SnapshotIterator) getRecMap(item map[string]types.AttributeValue) map[s
 			stringMap[k] = s.getRecMap(v.Value)
 		case *types.AttributeValueMemberL:
 			// Flatten the list by processing each item
-			var list []interface{} //nolint:prealloc // keeps nil for an empty list, the encoding released versions emit
+			var list []interface{} //nolint:prealloc // pre-existing; flagged since golangci-lint v2.16
 			for _, listItem := range v.Value {
 				list = append(list, s.getRecMap(map[string]types.AttributeValue{"": listItem})[""])
 			}
