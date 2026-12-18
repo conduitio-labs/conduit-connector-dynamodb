@@ -295,46 +295,68 @@ func (c *CDCIterator) stopAllShards() {
 	}
 }
 
-func (c *CDCIterator) getRecMap(item map[string]stypes.AttributeValue) map[string]interface{} { //nolint:dupl // different types
-	stringMap := make(map[string]interface{})
+func (c *CDCIterator) getRecMap(item map[string]stypes.AttributeValue) (map[string]interface{}, error) {
+	out := make(map[string]interface{}, len(item))
 	for k, v := range item {
-		switch v := v.(type) {
-		case *stypes.AttributeValueMemberS:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberN:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberB:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberBOOL:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberSS:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberNS:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberBS:
-			stringMap[k] = v.Value
-		case *stypes.AttributeValueMemberM:
-			stringMap[k] = c.getRecMap(v.Value)
-		case *stypes.AttributeValueMemberL:
-			var list []interface{} //nolint:prealloc // pre-existing; flagged since golangci-lint v2.16
-			for _, listItem := range v.Value {
-				list = append(list, c.getRecMap(map[string]stypes.AttributeValue{"": listItem})[""])
-			}
-			stringMap[k] = list
-		case *stypes.AttributeValueMemberNULL:
-			stringMap[k] = nil
-		default:
-			stringMap[k] = "<unknown>"
+		val, err := c.attrValue(v)
+		if err != nil {
+			return nil, fieldPath(k, err)
 		}
+		out[k] = val
 	}
-	return stringMap
+	return out, nil
 }
 
+// attrValue converts one attribute value. Invariant 6: every value keeps its
+// type and digits, or the record is refused with a code.
+func (c *CDCIterator) attrValue(v stypes.AttributeValue) (interface{}, error) { //nolint:dupl // different SDK types
+	switch v := v.(type) {
+	case *stypes.AttributeValueMemberS:
+		return v.Value, nil
+	case *stypes.AttributeValueMemberN:
+		return numberValue(v.Value)
+	case *stypes.AttributeValueMemberB:
+		return v.Value, nil
+	case *stypes.AttributeValueMemberBOOL:
+		return v.Value, nil
+	case *stypes.AttributeValueMemberSS:
+		return stringSet(v.Value), nil
+	case *stypes.AttributeValueMemberNS:
+		return numberSet(v.Value)
+	case *stypes.AttributeValueMemberBS:
+		return binarySet(v.Value), nil
+	case *stypes.AttributeValueMemberM:
+		return c.getRecMap(v.Value)
+	case *stypes.AttributeValueMemberL:
+		list := make([]interface{}, 0, len(v.Value))
+		for i, item := range v.Value {
+			val, err := c.attrValue(item)
+			if err != nil {
+				return nil, fieldPath(fmt.Sprintf("[%d]", i), err)
+			}
+			list = append(list, val)
+		}
+		return list, nil
+	case *stypes.AttributeValueMemberNULL:
+		return nil, nil //nolint:nilnil // a NULL attribute is a nil value
+	default:
+		// guard: unknown-attribute-refused tests=TestAttrValue_UnknownRefused
+		return nil, fmt.Errorf("%w: %T", ErrAttributeTypeUnsupported, v)
+	}
+}
+
+//nolint:funlen // one statement per record field
 func (c *CDCIterator) getOpenCDCRec(recWithTS recordWithTimestamp) (opencdc.Record, error) {
 	rec := recWithTS.Record
 
-	newImage := c.getRecMap(rec.Dynamodb.NewImage)
-	oldImage := c.getRecMap(rec.Dynamodb.OldImage)
+	newImage, err := c.getRecMap(rec.Dynamodb.NewImage)
+	if err != nil {
+		return opencdc.Record{}, fmt.Errorf("stream record new image: %w", err)
+	}
+	oldImage, err := c.getRecMap(rec.Dynamodb.OldImage)
+	if err != nil {
+		return opencdc.Record{}, fmt.Errorf("stream record old image: %w", err)
+	}
 	image := newImage
 	if rec.EventName == stypes.OperationTypeRemove {
 		image = oldImage
