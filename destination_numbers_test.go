@@ -18,9 +18,11 @@ import (
 	"errors"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/conduitio/conduit-commons/opencdc"
 )
 
 // TestConvertToAttributeValue_FloatsExact is the regression test for floats
@@ -53,5 +55,20 @@ func TestConvertToAttributeValue_FloatsRefused(t *testing.T) {
 		if _, err := convertToAttributeValue(f); !errors.Is(err, ErrNumberNotRepresentable) {
 			t.Errorf("%v: %v, want %v", f, err, ErrNumberNotRepresentable)
 		}
+	}
+}
+
+// A refusal names the field path, not the value: nested lists and maps add
+// their index or key, and no record data reaches the error.
+func TestConvertToAttributeValue_RefusalNamesThePath(t *testing.T) {
+	_, err := recordToDynamoDBItem(opencdc.Record{Payload: opencdc.Change{After: opencdc.StructuredData{
+		"top": map[string]any{"inner": []any{1.5, 123456.789, math.Inf(1)}},
+	}}})
+	if !errors.Is(err, ErrNumberNotRepresentable) {
+		t.Fatalf("got %v, want %v", err, ErrNumberNotRepresentable)
+	}
+
+	if msg := err.Error(); !strings.Contains(msg, "top: inner: [2]:") || strings.Contains(msg, "123456") {
+		t.Fatalf("error %q: want the path top: inner: [2] and no values", msg)
 	}
 }
