@@ -16,6 +16,8 @@ package dynamodb
 
 import (
 	"context"
+	"errors"
+	"math"
 	"os"
 	"strconv"
 	"testing"
@@ -160,8 +162,8 @@ func prepareDestinationIntegrationTest(ctx context.Context, t *testing.T) (*dyna
 }
 
 // Floats reach DynamoDB with every digit: a value read back is the value
-// written (1e-7 used to be stored as 0), and a key float addresses its own
-// item.
+// written (1e-7 used to be stored as 0), including the ends of DynamoDB's
+// number range.
 func TestDestination_FloatsRoundTrip(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -173,7 +175,7 @@ func TestDestination_FloatsRoundTrip(t *testing.T) {
 	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, dest.Config(), Connector.NewSpecification().SourceParams))
 	is.NoErr(dest.Open(ctx))
 
-	vals := []float64{1e-7, 0.1234567, 123456.78901234, -2.5e-100}
+	vals := []float64{1e-7, 0.1234567, 123456.78901234, -2.5e-100, 1234567, 9.87654321e-130, 1e125}
 	for i, v := range vals {
 		_, err := dest.Write(ctx, []opencdc.Record{{
 			Operation: opencdc.OperationCreate,
@@ -197,4 +199,91 @@ func TestDestination_FloatsRoundTrip(t *testing.T) {
 			t.Errorf("wrote %v, DynamoDB holds %v", v, got)
 		}
 	}
+}
+
+// A float key addresses its own item: 1e-7 used to be written as 0, so a
+// create keyed 1e-7 wrote the item keyed 0 and a delete keyed 1e-7 deleted it.
+func TestDestination_FloatKey(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	client, cfg := prepareDestinationIntegrationTest(ctx, t)
+	dest := &Destination{}
+	defer func() { is.NoErr(dest.Teardown(ctx)) }()
+
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, dest.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(dest.Open(ctx))
+
+	rec := func(op opencdc.Operation, skey any, v string) opencdc.Record {
+		return opencdc.Record{
+			Operation: op,
+			Key:       opencdc.StructuredData{"pkey": "fk", "skey": skey},
+			Payload:   opencdc.Change{After: opencdc.StructuredData{"pkey": "fk", "skey": skey, "v": v}},
+		}
+	}
+
+	_, err := dest.Write(ctx, []opencdc.Record{rec(opencdc.OperationCreate, 0, "zero"), rec(opencdc.OperationCreate, 1e-7, "tiny")})
+	is.NoErr(err)
+
+	_, err = dest.Write(ctx, []opencdc.Record{rec(opencdc.OperationDelete, 1e-7, "")})
+	is.NoErr(err)
+
+	get := func(skey string) map[string]types.AttributeValue {
+		out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+			TableName: aws.String(cfg["table"]),
+			Key: map[string]types.AttributeValue{
+				"pkey": &types.AttributeValueMemberS{Value: "fk"},
+				"skey": &types.AttributeValueMemberN{Value: skey},
+			},
+		})
+		is.NoErr(err)
+
+		return out.Item
+	}
+
+	if item := get("0"); item == nil || item["v"].(*types.AttributeValueMemberS).Value != "zero" {
+		t.Fatalf("the item keyed 0 was changed or deleted by records keyed 1e-7: %v", item)
+	}
+
+	if item := get("0.0000001"); len(item) != 0 {
+		t.Fatalf("the item keyed 1e-7 is still there after its delete: %v", item)
+	}
+}
+
+// Write acknowledges exactly the records before a refused one: for [good,
+// NaN, good] it reports 1 written, returns the code, and does not write the
+// third record.
+func TestDestination_RefusalAcksThePrefix(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+
+	client, cfg := prepareDestinationIntegrationTest(ctx, t)
+	dest := &Destination{}
+	defer func() { is.NoErr(dest.Teardown(ctx)) }()
+
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, dest.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(dest.Open(ctx))
+
+	recs := make([]opencdc.Record, 3)
+	for i, v := range []float64{1.5, math.NaN(), 2.5} {
+		recs[i] = opencdc.Record{
+			Operation: opencdc.OperationCreate,
+			Key:       opencdc.StructuredData{"pkey": "ack", "skey": i},
+			Payload:   opencdc.Change{After: opencdc.StructuredData{"pkey": "ack", "skey": i, "v": v}},
+		}
+	}
+
+	n, err := dest.Write(ctx, recs)
+	is.Equal(n, 1)
+	is.True(errors.Is(err, ErrNumberNotRepresentable))
+
+	out, err := client.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(cfg["table"]),
+		Key: map[string]types.AttributeValue{
+			"pkey": &types.AttributeValueMemberS{Value: "ack"},
+			"skey": &types.AttributeValueMemberN{Value: "2"},
+		},
+	})
+	is.NoErr(err)
+	is.Equal(len(out.Item), 0) // the record after the refused one was not written
 }
