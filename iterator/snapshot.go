@@ -100,7 +100,10 @@ func (s *SnapshotIterator) Next(_ context.Context) (opencdc.Record, error) {
 	item := s.items[s.index]
 	s.index++
 
-	newImage := s.getRecMap(item)
+	newImage, err := s.getRecMap(item)
+	if err != nil {
+		return opencdc.Record{}, fmt.Errorf("snapshot item: %w", err)
+	}
 	return s.buildOpenCDCRecord(newImage)
 }
 
@@ -120,8 +123,8 @@ func (s *SnapshotIterator) buildOpenCDCRecord(item map[string]interface{}) (open
 	}
 	pos := position.Position{
 		IteratorType: position.TypeSnapshot,
-		PartitionKey: fmt.Sprintf("%v", item[s.partitionKey]),
-		SortKey:      fmt.Sprintf("%v", item[s.sortKey]),
+		PartitionKey: keyText(item[s.partitionKey]),
+		SortKey:      keyText(item[s.sortKey]),
 		Time:         time.Now(),
 	}
 	recordPos, err := pos.ToRecordPosition()
@@ -140,38 +143,52 @@ func (s *SnapshotIterator) buildOpenCDCRecord(item map[string]interface{}) (open
 	), nil
 }
 
-func (s *SnapshotIterator) getRecMap(item map[string]types.AttributeValue) map[string]interface{} { //nolint:dupl // different types
-	stringMap := make(map[string]interface{})
+func (s *SnapshotIterator) getRecMap(item map[string]types.AttributeValue) (map[string]interface{}, error) {
+	out := make(map[string]interface{}, len(item))
 	for k, v := range item {
-		switch v := v.(type) {
-		case *types.AttributeValueMemberS:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberN:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberB:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberBOOL:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberSS:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberNS:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberBS:
-			stringMap[k] = v.Value
-		case *types.AttributeValueMemberM:
-			stringMap[k] = s.getRecMap(v.Value)
-		case *types.AttributeValueMemberL:
-			// Flatten the list by processing each item
-			var list []interface{}
-			for _, listItem := range v.Value {
-				list = append(list, s.getRecMap(map[string]types.AttributeValue{"": listItem})[""])
-			}
-			stringMap[k] = list
-		case *types.AttributeValueMemberNULL:
-			stringMap[k] = nil
-		default:
-			stringMap[k] = "<unknown>"
+		val, err := s.attrValue(v)
+		if err != nil {
+			return nil, fieldPath(k, err)
 		}
+		out[k] = val
 	}
-	return stringMap
+	return out, nil
+}
+
+// attrValue converts one attribute value. Invariant 6: every value keeps its
+// type and digits, or the record is refused with a code.
+func (s *SnapshotIterator) attrValue(v types.AttributeValue) (interface{}, error) { //nolint:dupl // different SDK types
+	switch v := v.(type) {
+	case *types.AttributeValueMemberS:
+		return v.Value, nil
+	case *types.AttributeValueMemberN:
+		return numberValue(v.Value)
+	case *types.AttributeValueMemberB:
+		return v.Value, nil
+	case *types.AttributeValueMemberBOOL:
+		return v.Value, nil
+	case *types.AttributeValueMemberSS:
+		return stringSet(v.Value), nil
+	case *types.AttributeValueMemberNS:
+		return numberSet(v.Value)
+	case *types.AttributeValueMemberBS:
+		return binarySet(v.Value), nil
+	case *types.AttributeValueMemberM:
+		return s.getRecMap(v.Value)
+	case *types.AttributeValueMemberL:
+		list := make([]interface{}, 0, len(v.Value))
+		for i, item := range v.Value {
+			val, err := s.attrValue(item)
+			if err != nil {
+				return nil, fieldPath(fmt.Sprintf("[%d]", i), err)
+			}
+			list = append(list, val)
+		}
+		return list, nil
+	case *types.AttributeValueMemberNULL:
+		return nil, nil //nolint:nilnil // a NULL attribute is a nil value
+	default:
+		// guard: unknown-attribute-refused tests=TestAttrValue_UnknownRefused
+		return nil, fmt.Errorf("%w: %T", ErrAttributeTypeUnsupported, v)
+	}
 }

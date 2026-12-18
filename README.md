@@ -27,6 +27,19 @@ events will be captured.
 The source connector uses [DynamoDB Streams](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html) to get CDC events,
 so you need to enable the stream before running the connector. Check out the documentation for [how to enable a DynamoDB Stream](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html#Streams.Enabling).
 
+### Attribute values
+
+Numbers (`N`) arrive as an int64 when they are integers in int64's range, otherwise as a float64 whose shortest decimal
+is the same number, so a DynamoDB destination writes them back unchanged. A number that neither holds exactly (more
+than about 17 significant digits, or an integer beyond int64 that a float64 does not write back identically) stops the
+source with `dynamodb.source.number_not_representable`; the error names the attribute path, not the value. Number
+sets (`NS`) arrive as lists of numbers, string and binary sets (`SS`, `BS`) as lists. An attribute type the connector
+does not know stops the source with `dynamodb.source.attribute_type_unsupported`.
+
+Up to v0.4.3 numbers arrived as strings, number sets as string lists, and unknown types as the string `<unknown>`.
+Downstream processors or destinations that expect strings need a change, for example a processor that formats the
+field.
+
 ## Destination
 A destination connector that takes a conduit record and stores it into a DynamoDB table.
 
