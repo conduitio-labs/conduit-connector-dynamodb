@@ -18,6 +18,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Fails (and deletes) a tag that is not v<semver> or does not match
+      # connector.yaml specification.version, as in the other connectors.
+      - name: Check Connector Tag
+        uses: conduitio/automation/actions/check_connector_tag@main
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
