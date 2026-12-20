@@ -72,3 +72,24 @@ func TestConvertToAttributeValue_RefusalNamesThePath(t *testing.T) {
 		t.Fatalf("error %q: want the path top: inner: [2] and no values", msg)
 	}
 }
+
+// Numbers are written in plain decimal notation, as AWS's marshaller writes
+// them (attributevalue encode.go:768, strconv 'f'): never exponent form.
+func TestConvertToAttributeValue_PlainDecimal(t *testing.T) {
+	for f, want := range map[float64]string{
+		1e-7:            "0.0000001",
+		1234567:         "1234567",
+		1.5e20:          "150000000000000000000",
+		-2.5e-10:        "-0.00000000025",
+		123456.78901234: "123456.78901234",
+	} {
+		av, err := convertToAttributeValue(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got := av.(*types.AttributeValueMemberN).Value; got != want {
+			t.Errorf("%v was written as %q, want %q", f, got, want)
+		}
+	}
+}
