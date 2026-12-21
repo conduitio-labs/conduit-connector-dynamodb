@@ -32,6 +32,7 @@ import (
 	smithyendpoints "github.com/aws/smithy-go/endpoints"
 	"github.com/conduitio-labs/conduit-connector-dynamodb/iterator"
 	"github.com/conduitio-labs/conduit-connector-dynamodb/position"
+	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
@@ -110,8 +111,26 @@ type Iterator interface {
 	Stop()
 }
 
+// NewSource returns the source behind the SDK middleware. It pins
+// sdk.batch.size to 0 which, with the SDK's sdk.batch.delay default of 0, is
+// passthrough: one record per read. SDK v0.18 would otherwise default the size to 100 and read ahead, which is a
+// behavior change this connector has not made on purpose. Moving to batching is
+// a separate decision; see TestSourceBatchDefaults.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{})
+	return sdk.SourceWithMiddleware(newSource())
+}
+
+func newSource() *Source {
+	return &Source{
+		config: SourceConfig{
+			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
+				SourceWithBatch: sdk.SourceWithBatch{
+					// sdk.batch.delay keeps the SDK default of 0.
+					BatchSize: lang.Ptr(0),
+				},
+			},
+		},
+	}
 }
 
 func (s *Source) Config() sdk.SourceConfig {
@@ -204,6 +223,10 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 
 func (s *Source) Teardown(ctx context.Context) error {
 	sdk.Logger(ctx).Info().Msg("Tearing down DynamoDB Source...")
+	// Teardown can run without a successful Open (the iterator is nil then).
+	if s.iterator != nil {
+		s.iterator.Stop()
+	}
 	return nil
 }
 
@@ -271,8 +294,13 @@ func (s *Source) prepareStream(ctx context.Context) error {
 func (s *Source) waitForStreamToBeEnabled(ctx context.Context) (*dynamodb.DescribeTableOutput, error) {
 	sdk.Logger(ctx).Info().Msg("waiting for stream to be enabled...")
 	for {
-		// Wait before checking
-		time.Sleep(5 * time.Second)
+		// Wait before checking. The Open ctx is cancelled by Teardown, so the
+		// wait must end with it (SDK v0.18 teardown contract).
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for stream to be enabled: %w", ctx.Err())
+		case <-time.After(5 * time.Second):
+		}
 		// Describe the table to check stream status
 		describeTableInput := &dynamodb.DescribeTableInput{
 			TableName: aws.String(s.config.Table),
