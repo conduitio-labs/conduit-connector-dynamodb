@@ -34,6 +34,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/schema/avro"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/conduitio/conduit-connector-sdk/schema"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
 )
@@ -697,4 +698,143 @@ func TestSource_SetsRefusedByDefault(t *testing.T) {
 	rec, err := openSource(ctx, t, listCfg).Read(ctx)
 	is.NoErr(err)
 	is.Equal(rec.Payload.After.(opencdc.StructuredData)["tags"], []any{[]byte{1, 2}})
+}
+
+// readThroughMiddleware reads the next record from src, retrying on
+// backoff, and decodes its payload with the schema the SDK attached.
+func readThroughMiddleware(ctx context.Context, t *testing.T, src sdk.Source) (opencdc.StructuredData, opencdc.StructuredData) {
+	t.Helper()
+
+	rctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	for {
+		rec, err := src.Read(rctx)
+		if errors.Is(err, sdk.ErrBackoffRetry) && rctx.Err() == nil {
+			continue
+		}
+
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+
+		subject, err := rec.Metadata.GetPayloadSchemaSubject()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		version, err := rec.Metadata.GetPayloadSchemaVersion()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sch, err := schema.Get(ctx, subject, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srd, err := sch.Serde()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		decode := func(d opencdc.Data) opencdc.StructuredData {
+			raw, ok := d.(opencdc.RawData)
+			if !ok || raw == nil {
+				return nil
+			}
+
+			var out opencdc.StructuredData
+			if err := srd.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+
+			return out
+		}
+
+		return decode(rec.Payload.Before), decode(rec.Payload.After)
+	}
+}
+
+// TestSource_UpdateAddsAndRemovesAttribute is the regression test for #435:
+// with default settings, an update that adds an attribute stopped the
+// pipeline with "avro: missing required field w", on every restart, and an
+// update that removes one dropped it from the before image without an error.
+// Through the SDK middleware, both updates now arrive with every attribute,
+// for the default settings, numbers.asString and sets.asList.
+func TestSource_UpdateAddsAndRemovesAttribute(t *testing.T) {
+	for _, extra := range []map[string]string{
+		{},
+		{"numbers.asString": "true"},
+		{"sets.asList": "true"},
+	} {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			client, cfg := prepareSourceIntegrationTest(ctx, t)
+			for k, v := range extra {
+				cfg[k] = v
+			}
+
+			key := map[string]types.AttributeValue{
+				PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+				SortKey:      &types.AttributeValueMemberN{Value: "1"},
+			}
+			item := map[string]types.AttributeValue{"v": &types.AttributeValueMemberS{Value: "a"}}
+			for k, v := range key {
+				item[k] = v
+			}
+			_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
+			is.NoErr(err)
+
+			src := sdk.SourceWithMiddleware(NewSource())
+			defer func() { _ = src.Teardown(context.Background()) }()
+			is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			is.NoErr(src.Open(ctx, nil))
+
+			_, _ = readThroughMiddleware(ctx, t, src) // snapshot
+			time.Sleep(time.Second)
+
+			update := func(expr string, values map[string]types.AttributeValue) {
+				_, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+					TableName: aws.String(cfg[ConfigTable]), Key: key,
+					UpdateExpression: aws.String(expr), ExpressionAttributeValues: values,
+				})
+				is.NoErr(err)
+			}
+
+			// Add w, and a number n.
+			update("SET w = :w, n = :n", map[string]types.AttributeValue{
+				":w": &types.AttributeValueMemberS{Value: "b"},
+				":n": &types.AttributeValueMemberN{Value: "10"},
+			})
+
+			before, after := readThroughMiddleware(ctx, t, src)
+			is.Equal(before["w"], nil)
+			is.Equal(after["w"], "b")
+			if extra["numbers.asString"] == "true" {
+				is.Equal(after["n"], "10")
+			} else {
+				is.Equal(after["n"], 10.0)
+			}
+
+			// Remove w: the before image keeps it.
+			update("REMOVE w", nil)
+
+			before, after = readThroughMiddleware(ctx, t, src)
+			is.Equal(before["w"], "b")
+			is.Equal(after["w"], nil)
+
+			if extra["sets.asList"] == "true" {
+				// Add a string set.
+				update("SET tags = :t", map[string]types.AttributeValue{
+					":t": &types.AttributeValueMemberSS{Value: []string{"x"}},
+				})
+
+				before, after = readThroughMiddleware(ctx, t, src)
+				is.Equal(before["tags"], nil)
+				is.Equal(after["tags"], []any{"x"})
+			}
+		})
+	}
 }

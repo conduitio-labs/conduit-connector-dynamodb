@@ -30,6 +30,17 @@ specification:
     as lists of numbers, or of strings with `numbers.asString`). An attribute type the connector does not know stops the
     source with `dynamodb.source.attribute_type_unsupported`.
 
+    ### Updates that add or remove attributes
+
+    The SDK's schema extraction builds a record's payload schema from its `after` image and encodes `before` with it.
+    When an update adds or removes an attribute, or changes its type, the two images differ, so the source registers one
+    payload schema that holds both and attaches it to the record (under the same subject the SDK uses). An attribute
+    present in only one image is an optional field (default null), and an attribute whose type changes is a union of
+    both types, so nothing is dropped or converted. An Avro record has no "absent" value: an attribute missing from one
+    image decodes as `null` there, the same as a DynamoDB `NULL`. Up to v0.4.3 an update that added an attribute stopped
+    the pipeline with `avro: missing required field`, on every restart, and an update that removed one dropped it from
+    the `before` image without an error (#435).
+
     **Breaking change (v0.5.0).** Up to v0.4.3 numbers arrived as strings, an item holding a set (`NS`, `SS`, `BS`)
     failed at the plugin boundary, and unknown types arrived as the string `<unknown>`. Numeric partition and sort keys
     now arrive as float64 too. Downstream processors or destinations that expect strings need a change: set
