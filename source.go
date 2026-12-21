@@ -56,6 +56,11 @@ type SourceConfig struct {
 	RecordsPollingPeriod time.Duration `json:"recordsPollingPeriod" default:"1s"`
 	// SkipSnapshot determines weather to skip the snapshot or not.
 	SkipSnapshot bool `json:"skipSnapshot" default:"false"`
+	// NumbersAsString passes every number (N, and each member of NS) on as
+	// its exact decimal text. By default a number becomes a float64, and a
+	// number a float64 does not hold exactly stops the source with
+	// dynamodb.source.number_not_representable.
+	NumbersAsString bool `json:"numbers.asString" default:"false"`
 }
 
 // AWSLoadOpts returns the AWS configuration options based on the source config.
@@ -155,12 +160,12 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 	// Create the needed iterator
 	var itr Iterator
 	if s.config.SkipSnapshot {
-		itr, err = iterator.NewCDCIterator(ctx, s.config.Table, partitionKey, sortKey, s.streamsClient, s.streamArn, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, p)
+		itr, err = iterator.NewCDCIterator(ctx, s.config.Table, partitionKey, sortKey, s.streamsClient, s.streamArn, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, p, s.config.NumbersAsString)
 		if err != nil {
 			return fmt.Errorf("error creating CDC iterator: %w", err)
 		}
 	} else {
-		itr, err = iterator.NewCombinedIterator(ctx, s.config.Table, partitionKey, sortKey, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, s.dynamoDBClient, s.streamsClient, s.streamArn, p)
+		itr, err = iterator.NewCombinedIterator(ctx, s.config.Table, partitionKey, sortKey, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, s.dynamoDBClient, s.streamsClient, s.streamArn, p, s.config.NumbersAsString)
 		if err != nil {
 			return fmt.Errorf("error creating combined iterator: %w", err)
 		}

@@ -31,6 +31,7 @@ import (
 	"github.com/conduitio-labs/conduit-connector-dynamodb/iterator"
 	"github.com/conduitio-labs/conduit-connector-dynamodb/position"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-commons/schema/avro"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
@@ -59,8 +60,8 @@ func (r Records) Len() int {
 
 func (r Records) Less(i, j int) bool {
 	// Ensure that both records have a sort key
-	sortKeyI, okI := r[i].Key.(opencdc.StructuredData)[SortKey].(int64)
-	sortKeyJ, okJ := r[j].Key.(opencdc.StructuredData)[SortKey].(int64)
+	sortKeyI, okI := r[i].Key.(opencdc.StructuredData)[SortKey].(float64)
+	sortKeyJ, okJ := r[j].Key.(opencdc.StructuredData)[SortKey].(float64)
 
 	// If either key is not present or not a number
 	if !okI || !okJ {
@@ -114,7 +115,7 @@ func TestSource_SuccessfulSnapshot(t *testing.T) {
 	// sort the records then assert the values.
 	sort.Sort(got)
 	for i, rec := range got {
-		is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: fmt.Sprintf("pkey%d", i), SortKey: int64(i)})
+		is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: fmt.Sprintf("pkey%d", i), SortKey: float64(i)})
 	}
 }
 
@@ -192,7 +193,7 @@ func TestSource_EmptyTable(t *testing.T) {
 			continue
 		}
 		is.NoErr(err)
-		is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: "pkey0", SortKey: int64(0)})
+		is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: "pkey0", SortKey: 0.0})
 		is.Equal(rec.Operation, opencdc.OperationCreate)
 		break
 	}
@@ -244,7 +245,7 @@ func TestSource_CDC(t *testing.T) {
 	// snapshot, one record
 	rec, err := source.Read(ctx)
 	is.NoErr(err)
-	is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: "pkey1", SortKey: int64(1)})
+	is.Equal(rec.Payload.After, opencdc.StructuredData{PartitionKey: "pkey1", SortKey: 1.0})
 
 	time.Sleep(1 * time.Second)
 	// add a row, will be captured by CDC
@@ -288,13 +289,13 @@ func TestSource_CDC(t *testing.T) {
 			switch i {
 			case 0:
 				is.True(rec2.Operation == opencdc.OperationCreate)
-				is.Equal(rec2.Payload.After, opencdc.StructuredData{PartitionKey: "pkey2", SortKey: int64(2)})
+				is.Equal(rec2.Payload.After, opencdc.StructuredData{PartitionKey: "pkey2", SortKey: 2.0})
 			case 1:
 				is.True(rec2.Operation == opencdc.OperationUpdate)
-				is.Equal(rec2.Payload.After, opencdc.StructuredData{"data": "newValue", PartitionKey: "pkey1", SortKey: int64(1)})
+				is.Equal(rec2.Payload.After, opencdc.StructuredData{"data": "newValue", PartitionKey: "pkey1", SortKey: 1.0})
 			case 2:
 				is.True(rec2.Operation == opencdc.OperationDelete)
-				is.Equal(rec2.Payload.Before, opencdc.StructuredData{PartitionKey: "pkey2", SortKey: int64(2)})
+				is.Equal(rec2.Payload.Before, opencdc.StructuredData{PartitionKey: "pkey2", SortKey: 2.0})
 			}
 			i++
 		}
@@ -468,9 +469,9 @@ func deleteTable(ctx context.Context, client *dynamodb.Client, tableName string)
 
 // TestSource_NumbersKeepTheirType is the regression test for the source
 // passing DynamoDB numbers on as strings, so a DynamoDB-to-DynamoDB pipeline
-// wrote N attributes as S. Numbers arrive as int64 or float64 with the same
-// value, sets as lists, and a number with more digits than a float64 holds
-// stops the source with a code instead of being rounded.
+// wrote N attributes as S. Numbers arrive as float64 with the same value,
+// sets as lists, and a number with more digits than a float64 holds stops
+// the source with a code instead of being rounded.
 func TestSource_NumbersKeepTheirType(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
@@ -506,13 +507,12 @@ func TestSource_NumbersKeepTheirType(t *testing.T) {
 
 	got := rec.Payload.After.(opencdc.StructuredData)
 	is.Equal(got["dec"], 123456.78901234)
-	is.Equal(got["int"], int64(42))
-	is.Equal(got[SortKey], int64(1))
+	is.Equal(got["int"], 42.0)
+	is.Equal(got[SortKey], 1.0)
 	is.Equal(got["m"], map[string]any{"x": 1.5})
 
-	ns, _ := got["ns"].([]any)
 	ss, _ := got["ss"].([]any)
-	is.Equal(len(ns), 2)
+	is.Equal(got["ns"], []any{1.0, 2.5})
 	is.Equal(len(ss), 2)
 	is.NoErr(source.Teardown(ctx))
 
@@ -526,4 +526,107 @@ func TestSource_NumbersKeepTheirType(t *testing.T) {
 
 	_, err = source2.Read(ctx)
 	is.True(errors.Is(err, iterator.ErrNumberNotRepresentable))
+}
+
+// openSource opens a source on cfg, read from the start.
+func openSource(ctx context.Context, t *testing.T, cfg map[string]string) *Source {
+	t.Helper()
+
+	is := is.New(t)
+	source := &Source{}
+	t.Cleanup(func() { _ = source.Teardown(context.Background()) }) //nolint:contextcheck // ctx may be canceled by then
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, source.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(source.Open(ctx, nil))
+
+	return source
+}
+
+// TestSource_NumberUpdateKeepsItsType: an attribute updated from 10 to 10.5
+// arrives as a float64 both times, so the schema extracted from the first
+// record encodes the second. Before, 10 arrived as an int64 and 10.5 as a
+// float64, and the second record did not fit the first one's schema.
+func TestSource_NumberUpdateKeepsItsType(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := prepareSourceIntegrationTest(ctx, t)
+
+	key := map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}
+	item := map[string]types.AttributeValue{"v": &types.AttributeValueMemberN{Value: "10"}}
+	for k, v := range key {
+		item[k] = v
+	}
+
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
+	is.NoErr(err)
+
+	source := openSource(ctx, t, cfg)
+
+	snap, err := source.Read(ctx)
+	is.NoErr(err)
+
+	time.Sleep(time.Second)
+
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                 aws.String(cfg[ConfigTable]),
+		Key:                       key,
+		UpdateExpression:          aws.String("SET v = :v"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":v": &types.AttributeValueMemberN{Value: "10.5"}},
+	})
+	is.NoErr(err)
+
+	readCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	var upd opencdc.Record
+	for {
+		upd, err = source.Read(readCtx)
+		if err == nil || readCtx.Err() != nil {
+			break
+		}
+	}
+	is.NoErr(err)
+
+	before := snap.Payload.After.(opencdc.StructuredData)
+	after := upd.Payload.After.(opencdc.StructuredData)
+	is.Equal(before["v"], 10.0)
+	is.Equal(after["v"], 10.5)
+
+	serde, err := avro.SerdeForType(map[string]any(before))
+	is.NoErr(err)
+
+	_, err = serde.Marshal(map[string]any(after))
+	is.NoErr(err) // the update encodes with the schema of the first record
+}
+
+// TestSource_NumbersAsString: with numbers.asString every number arrives as
+// DynamoDB's exact decimal text, including one a float64 does not hold, which
+// the default refuses.
+func TestSource_NumbersAsString(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := prepareSourceIntegrationTest(ctx, t)
+
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+		"big":        &types.AttributeValueMemberN{Value: "9007199254740993"},
+		"ns":         &types.AttributeValueMemberNS{Value: []string{"10.5"}},
+	}})
+	is.NoErr(err)
+
+	_, err = openSource(ctx, t, cfg).Read(ctx)
+	is.True(errors.Is(err, iterator.ErrNumberNotRepresentable)) // 2^53+1 is refused by default
+
+	cfg["numbers.asString"] = "true"
+
+	rec, err := openSource(ctx, t, cfg).Read(ctx)
+	is.NoErr(err)
+
+	got := rec.Payload.After.(opencdc.StructuredData)
+	is.Equal(got["big"], "9007199254740993")
+	is.Equal(got["ns"], []any{"10.5"})
+	is.Equal(got[SortKey], "1")
 }

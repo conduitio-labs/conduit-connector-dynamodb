@@ -32,6 +32,8 @@ import (
 )
 
 type CDCIterator struct {
+	// numbersAsString passes numbers on as their decimal text.
+	numbersAsString        bool
 	tableName              string
 	partitionKey           string
 	sortKey                string
@@ -60,8 +62,9 @@ type shardProcessor struct {
 	tomb          *tomb.Tomb
 }
 
-func NewCDCIterator(ctx context.Context, tableName string, pKey string, sKey string, client *dynamodbstreams.Client, streamArn string, discoveryPollingPeriod time.Duration, recordsPollingPeriod time.Duration, p position.Position) (*CDCIterator, error) {
+func NewCDCIterator(ctx context.Context, tableName string, pKey string, sKey string, client *dynamodbstreams.Client, streamArn string, discoveryPollingPeriod time.Duration, recordsPollingPeriod time.Duration, p position.Position, numbersAsString bool) (*CDCIterator, error) {
 	c := &CDCIterator{
+		numbersAsString:        numbersAsString,
 		tableName:              tableName,
 		partitionKey:           pKey,
 		sortKey:                sKey,
@@ -314,7 +317,7 @@ func (c *CDCIterator) attrValue(v stypes.AttributeValue) (interface{}, error) { 
 	case *stypes.AttributeValueMemberS:
 		return v.Value, nil
 	case *stypes.AttributeValueMemberN:
-		return numberValue(v.Value)
+		return numberValue(v.Value, c.numbersAsString)
 	case *stypes.AttributeValueMemberB:
 		return v.Value, nil
 	case *stypes.AttributeValueMemberBOOL:
@@ -322,7 +325,7 @@ func (c *CDCIterator) attrValue(v stypes.AttributeValue) (interface{}, error) { 
 	case *stypes.AttributeValueMemberSS:
 		return stringSet(v.Value), nil
 	case *stypes.AttributeValueMemberNS:
-		return numberSet(v.Value)
+		return numberSet(v.Value, c.numbersAsString)
 	case *stypes.AttributeValueMemberBS:
 		return binarySet(v.Value), nil
 	case *stypes.AttributeValueMemberM:

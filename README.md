@@ -29,16 +29,20 @@ so you need to enable the stream before running the connector. Check out the doc
 
 ### Attribute values
 
-Numbers (`N`) arrive as an int64 when they are integers in int64's range, otherwise as a float64 whose shortest decimal
-is the same number, so a DynamoDB destination writes them back unchanged. A number that neither holds exactly (more
-than about 17 significant digits, or an integer beyond int64 that a float64 does not write back identically) stops the
-source with `dynamodb.source.number_not_representable`; the error names the attribute path, not the value. Number
-sets (`NS`) arrive as lists of numbers, string and binary sets (`SS`, `BS`) as lists. An attribute type the connector
-does not know stops the source with `dynamodb.source.attribute_type_unsupported`.
+Numbers (`N`) arrive as a float64, integers included, so an attribute has one type whatever its values: an update
+from `10` to `10.5` keeps the schema extracted from the first record. A number a float64 does not hold exactly stops
+the source with `dynamodb.source.number_not_representable`: an integer of 2^53 (9007199254740992) or more in
+magnitude, or a decimal with more significant digits than a float64 holds (about 15 to 17). The error names the
+attribute path, not the value. Set `numbers.asString: true` to pass every number on as DynamoDB's exact decimal
+text instead, for tables with such numbers. Number sets (`NS`) arrive as lists of numbers (or strings, with
+`numbers.asString`), string and binary sets (`SS`, `BS`) as lists. An attribute type the connector does not know
+stops the source with `dynamodb.source.attribute_type_unsupported`.
 
-Up to v0.4.3 numbers arrived as strings, number sets as string lists, and unknown types as the string `<unknown>`.
-Downstream processors or destinations that expect strings need a change, for example a processor that formats the
-field.
+**Breaking change.** Up to v0.4.3 numbers arrived as strings, number sets as string lists, and unknown types as the
+string `<unknown>`. Numeric partition and sort keys now arrive as float64 too. Downstream processors or destinations
+that expect strings need a change: set `numbers.asString: true` to keep numbers as text (now the exact DynamoDB
+decimal), or format the field with a processor. A table holding an integer of 2^53 or more, or a long decimal, stops
+the source with the code unless `numbers.asString` is set.
 
 ## Destination
 A destination connector that takes a conduit record and stores it into a DynamoDB table.
@@ -125,6 +129,13 @@ pipelines:
           # Type: duration
           # Required: no
           discoveryPollingPeriod: "10s"
+          # NumbersAsString passes every number (N, and each member of NS) on as
+          # its exact decimal text. By default a number becomes a float64, and a
+          # number a float64 does not hold exactly stops the source with
+          # dynamodb.source.number_not_representable.
+          # Type: bool
+          # Required: no
+          numbers.asString: "false"
           # Records polling period for the CDC mode of how often to get new
           # records from a shard, formatted as a time.Duration string.
           # Type: duration
