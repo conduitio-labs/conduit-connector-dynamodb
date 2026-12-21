@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -497,9 +498,15 @@ func TestSource_NumbersKeepTheirType(t *testing.T) {
 		"m":   &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{"x": &types.AttributeValueMemberN{Value: "1.5"}}},
 	})
 
+	setsCfg := map[string]string{}
+	for k, v := range cfg {
+		setsCfg[k] = v
+	}
+	setsCfg["sets.asList"] = "true"
+
 	source := &Source{}
 	defer func() { is.NoErr(source.Teardown(ctx)) }()
-	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, source.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(sdk.Util.ParseConfig(ctx, setsCfg, source.Config(), Connector.NewSpecification().SourceParams))
 	is.NoErr(source.Open(ctx, nil))
 
 	rec, err := source.Read(ctx)
@@ -613,7 +620,6 @@ func TestSource_NumbersAsString(t *testing.T) {
 		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
 		SortKey:      &types.AttributeValueMemberN{Value: "1"},
 		"big":        &types.AttributeValueMemberN{Value: "9007199254740993"},
-		"ns":         &types.AttributeValueMemberNS{Value: []string{"10.5"}},
 	}})
 	is.NoErr(err)
 
@@ -627,6 +633,68 @@ func TestSource_NumbersAsString(t *testing.T) {
 
 	got := rec.Payload.After.(opencdc.StructuredData)
 	is.Equal(got["big"], "9007199254740993")
-	is.Equal(got["ns"], []any{"10.5"})
 	is.Equal(got[SortKey], "1")
+}
+
+// TestSource_SetsRefusedByDefault: a record has no set type, so an item with
+// a set stops the source with dynamodb.source.set_unsupported, on the
+// snapshot and on the stream, instead of becoming a list that a DynamoDB
+// destination writes back as L. With sets.asList the set arrives as a list.
+func TestSource_SetsRefusedByDefault(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := prepareSourceIntegrationTest(ctx, t)
+
+	put := func(pkey string, set types.AttributeValue) {
+		_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: map[string]types.AttributeValue{
+			PartitionKey: &types.AttributeValueMemberS{Value: pkey},
+			SortKey:      &types.AttributeValueMemberN{Value: "1"},
+			"tags":       set,
+		}})
+		is.NoErr(err)
+	}
+
+	put("snap", &types.AttributeValueMemberSS{Value: []string{"a", "b"}})
+
+	_, err := openSource(ctx, t, cfg).Read(ctx)
+	is.True(errors.Is(err, iterator.ErrSetUnsupported)) // snapshot
+	is.True(strings.Contains(err.Error(), "tags"))
+
+	// The stream: a source that starts after the snapshot item is deleted.
+	_, err = client.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(cfg[ConfigTable]), Key: map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "snap"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}})
+	is.NoErr(err)
+
+	cdcCfg := map[string]string{}
+	for k, v := range cfg {
+		cdcCfg[k] = v
+	}
+	cdcCfg["skipSnapshot"] = "true"
+
+	stream := openSource(ctx, t, cdcCfg)
+	time.Sleep(time.Second)
+	put("cdc", &types.AttributeValueMemberBS{Value: [][]byte{{1, 2}}})
+
+	readCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	for {
+		_, err = stream.Read(readCtx)
+		if errors.Is(err, iterator.ErrSetUnsupported) || readCtx.Err() != nil {
+			break
+		}
+	}
+	is.True(errors.Is(err, iterator.ErrSetUnsupported)) // stream
+
+	listCfg := map[string]string{}
+	for k, v := range cfg {
+		listCfg[k] = v
+	}
+	listCfg["sets.asList"] = "true"
+
+	rec, err := openSource(ctx, t, listCfg).Read(ctx)
+	is.NoErr(err)
+	is.Equal(rec.Payload.After.(opencdc.StructuredData)["tags"], []any{[]byte{1, 2}})
 }

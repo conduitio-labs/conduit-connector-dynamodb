@@ -29,8 +29,8 @@ import (
 
 // SnapshotIterator to iterate through DynamoDB items in a specific table.
 type SnapshotIterator struct {
-	// numbersAsString passes numbers on as their decimal text.
-	numbersAsString  bool
+	// opts decide how attribute values convert.
+	opts             Options
 	tableName        string
 	partitionKey     string
 	sortKey          string
@@ -43,9 +43,9 @@ type SnapshotIterator struct {
 }
 
 // NewSnapshotIterator initializes a SnapshotIterator starting from the provided position.
-func NewSnapshotIterator(tableName string, pKey string, sKey string, client *dynamodb.Client, p position.Position, numbersAsString bool) (*SnapshotIterator, error) {
+func NewSnapshotIterator(tableName string, pKey string, sKey string, client *dynamodb.Client, p position.Position, opts Options) (*SnapshotIterator, error) {
 	return &SnapshotIterator{
-		numbersAsString:  numbersAsString,
+		opts:             opts,
 		tableName:        tableName,
 		partitionKey:     pKey,
 		sortKey:          sKey,
@@ -165,17 +165,17 @@ func (s *SnapshotIterator) attrValue(v types.AttributeValue) (interface{}, error
 	case *types.AttributeValueMemberS:
 		return v.Value, nil
 	case *types.AttributeValueMemberN:
-		return numberValue(v.Value, s.numbersAsString)
+		return numberValue(v.Value, s.opts.NumbersAsString)
 	case *types.AttributeValueMemberB:
 		return v.Value, nil
 	case *types.AttributeValueMemberBOOL:
 		return v.Value, nil
 	case *types.AttributeValueMemberSS:
-		return stringSet(v.Value), nil
+		return stringSet(v.Value, s.opts)
 	case *types.AttributeValueMemberNS:
-		return numberSet(v.Value, s.numbersAsString)
+		return numberSet(v.Value, s.opts)
 	case *types.AttributeValueMemberBS:
-		return binarySet(v.Value), nil
+		return binarySet(v.Value, s.opts)
 	case *types.AttributeValueMemberM:
 		return s.getRecMap(v.Value)
 	case *types.AttributeValueMemberL:

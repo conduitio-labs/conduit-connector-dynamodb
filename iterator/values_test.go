@@ -17,6 +17,7 @@ package iterator
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -77,21 +78,22 @@ func TestNumberValue_AsString(t *testing.T) {
 	}
 }
 
-// Sets become []any so a record can carry them; a number set converts each
-// member; an unknown attribute type is refused instead of "<unknown>".
+// With sets.asList, sets become []any so a record can carry them, and a
+// number set converts each member; a nested refusal names its path.
 func TestAttrValue_SetsAndUnknown(t *testing.T) {
-	s := &SnapshotIterator{}
+	s := &SnapshotIterator{opts: Options{SetsAsList: true}}
 
 	got, err := s.getRecMap(map[string]types.AttributeValue{
 		"ns": &types.AttributeValueMemberNS{Value: []string{"1", "2.5"}},
 		"ss": &types.AttributeValueMemberSS{Value: []string{"a"}},
+		"bs": &types.AttributeValueMemberBS{Value: [][]byte{{1, 2}}},
 		"l":  &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberN{Value: "7"}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	want := map[string]any{"ns": []any{1.0, 2.5}, "ss": []any{"a"}, "l": []any{7.0}}
+	want := map[string]any{"ns": []any{1.0, 2.5}, "ss": []any{"a"}, "bs": []any{[]byte{1, 2}}, "l": []any{7.0}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, want %#v", got, want)
 	}
@@ -126,7 +128,7 @@ func TestAttrValue_UnknownRefused(t *testing.T) {
 
 // The stream path converts numbers the same way as the snapshot path.
 func TestAttrValue_StreamNumbers(t *testing.T) {
-	c := &CDCIterator{}
+	c := &CDCIterator{opts: Options{SetsAsList: true}}
 
 	got, err := c.getRecMap(map[string]stypes.AttributeValue{
 		"n":  &stypes.AttributeValueMemberN{Value: "10"},
@@ -140,10 +142,61 @@ func TestAttrValue_StreamNumbers(t *testing.T) {
 		t.Fatalf("got %#v, want %#v", got, want)
 	}
 
-	c.numbersAsString = true
+	c.opts.NumbersAsString = true
 
 	got, err = c.getRecMap(map[string]stypes.AttributeValue{"n": &stypes.AttributeValueMemberN{Value: "9007199254740993"}})
 	if err != nil || got["n"] != "9007199254740993" {
 		t.Fatalf("asString: got %#v, %v", got, err)
+	}
+}
+
+// TestAttrValue_SetsRefused: a record has no set type, so by default a set
+// stops the source with a code and its path, on both paths, instead of
+// silently becoming a list that a DynamoDB destination writes back as L.
+func TestAttrValue_SetsRefused(t *testing.T) {
+	s := &SnapshotIterator{}
+
+	for name, v := range map[string]types.AttributeValue{
+		"ns": &types.AttributeValueMemberNS{Value: []string{"1"}},
+		"ss": &types.AttributeValueMemberSS{Value: []string{"a"}},
+		"bs": &types.AttributeValueMemberBS{Value: [][]byte{{1}}},
+	} {
+		_, err := s.getRecMap(map[string]types.AttributeValue{"m": &types.AttributeValueMemberM{
+			Value: map[string]types.AttributeValue{name: v},
+		}})
+		if !errors.Is(err, ErrSetUnsupported) || !strings.HasPrefix(err.Error(), "m: "+name+": ") {
+			t.Errorf("snapshot %s: got %v, want %v with the path m: %s", name, err, ErrSetUnsupported, name)
+		}
+	}
+
+	c := &CDCIterator{}
+
+	for name, v := range map[string]stypes.AttributeValue{
+		"ns": &stypes.AttributeValueMemberNS{Value: []string{"1"}},
+		"ss": &stypes.AttributeValueMemberSS{Value: []string{"a"}},
+		"bs": &stypes.AttributeValueMemberBS{Value: [][]byte{{1}}},
+	} {
+		if _, err := c.getRecMap(map[string]stypes.AttributeValue{name: v}); !errors.Is(err, ErrSetUnsupported) {
+			t.Errorf("stream %s: got %v, want %v", name, err, ErrSetUnsupported)
+		}
+	}
+}
+
+// With sets.asList the stream path converts every set kind to a list.
+func TestAttrValue_StreamSetsAsList(t *testing.T) {
+	c := &CDCIterator{opts: Options{SetsAsList: true}}
+
+	got, err := c.getRecMap(map[string]stypes.AttributeValue{
+		"ns": &stypes.AttributeValueMemberNS{Value: []string{"1", "2.5"}},
+		"ss": &stypes.AttributeValueMemberSS{Value: []string{"a"}},
+		"bs": &stypes.AttributeValueMemberBS{Value: [][]byte{{1}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]any{"ns": []any{1.0, 2.5}, "ss": []any{"a"}, "bs": []any{[]byte{1}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
 	}
 }

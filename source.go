@@ -61,6 +61,11 @@ type SourceConfig struct {
 	// number a float64 does not hold exactly stops the source with
 	// dynamodb.source.number_not_representable.
 	NumbersAsString bool `json:"numbers.asString" default:"false"`
+	// SetsAsList passes sets (NS, SS, BS) on as lists. A record has no set
+	// type, so by default a set attribute stops the source with
+	// dynamodb.source.set_unsupported rather than becoming a list silently: a
+	// DynamoDB destination would write that list back as L, not as a set.
+	SetsAsList bool `json:"sets.asList" default:"false"`
 }
 
 // AWSLoadOpts returns the AWS configuration options based on the source config.
@@ -160,12 +165,12 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
 	// Create the needed iterator
 	var itr Iterator
 	if s.config.SkipSnapshot {
-		itr, err = iterator.NewCDCIterator(ctx, s.config.Table, partitionKey, sortKey, s.streamsClient, s.streamArn, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, p, s.config.NumbersAsString)
+		itr, err = iterator.NewCDCIterator(ctx, s.config.Table, partitionKey, sortKey, s.streamsClient, s.streamArn, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, p, iterator.Options{NumbersAsString: s.config.NumbersAsString, SetsAsList: s.config.SetsAsList})
 		if err != nil {
 			return fmt.Errorf("error creating CDC iterator: %w", err)
 		}
 	} else {
-		itr, err = iterator.NewCombinedIterator(ctx, s.config.Table, partitionKey, sortKey, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, s.dynamoDBClient, s.streamsClient, s.streamArn, p, s.config.NumbersAsString)
+		itr, err = iterator.NewCombinedIterator(ctx, s.config.Table, partitionKey, sortKey, s.config.DiscoveryPollingPeriod, s.config.RecordsPollingPeriod, s.dynamoDBClient, s.streamsClient, s.streamArn, p, iterator.Options{NumbersAsString: s.config.NumbersAsString, SetsAsList: s.config.SetsAsList})
 		if err != nil {
 			return fmt.Errorf("error creating combined iterator: %w", err)
 		}

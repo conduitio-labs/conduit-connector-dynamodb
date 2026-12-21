@@ -33,16 +33,28 @@ var (
 	// ErrAttributeTypeUnsupported is returned for an attribute value type the
 	// source does not know. It used to be replaced by the string "<unknown>".
 	ErrAttributeTypeUnsupported = errors.New("dynamodb.source.attribute_type_unsupported")
+	// ErrSetUnsupported is returned for a set attribute (NS, SS or BS) when
+	// sets.asList is off. A record has no set type: a set would arrive as a
+	// list, and a DynamoDB destination would write it back as a list (L), a
+	// silent type change. Up to v0.4.3 an item with a set failed at the
+	// plugin boundary, so refusing it is not a regression.
+	ErrSetUnsupported = errors.New("dynamodb.source.set_unsupported")
 )
 
-// numberValue converts a DynamoDB number to an int64 when it is an integer
-// in int64's range, otherwise to the float64 whose shortest decimal is the
-// same number. A number that would change (more than float64's ~17
-// significant digits, or an integer outside int64 that a float64 does not
-// hold exactly) is refused. The error names no value.
-//
-// Before, numbers were passed on as strings: a silent type change, so a
-// DynamoDB-to-DynamoDB pipeline turned N attributes into S attributes.
+// Options are the source settings that decide how attribute values convert.
+type Options struct {
+	// NumbersAsString passes every number on as DynamoDB's decimal text.
+	NumbersAsString bool
+	// SetsAsList passes sets on as lists instead of refusing them.
+	SetsAsList bool
+}
+
+// errSet is ErrSetUnsupported with the remedy.
+func errSet(kind string) error {
+	return fmt.Errorf("%w: a %s attribute; set sets.asList: true to read sets as lists (a DynamoDB destination "+
+		"then writes a list, L, not a set)", ErrSetUnsupported, kind)
+}
+
 // maxExactInt is 2^53: every integer below it in magnitude is a float64
 // exactly, and from it on some are not, so a consumer could not tell which.
 var maxExactInt = new(big.Int).Lsh(big.NewInt(1), 53)
@@ -83,11 +95,16 @@ func numberValue(n string, asString bool) (any, error) {
 	return f, nil
 }
 
-func numberSet(ns []string, asString bool) ([]any, error) {
+func numberSet(ns []string, o Options) ([]any, error) {
+	// guard: set-refused tests=TestAttrValue_SetsRefused
+	if !o.SetsAsList {
+		return nil, errSet("number set (NS)")
+	}
+
 	out := make([]any, len(ns))
 
 	for i, n := range ns {
-		v, err := numberValue(n, asString)
+		v, err := numberValue(n, o.NumbersAsString)
 		if err != nil {
 			return nil, fmt.Errorf("[%d]: %w", i, err)
 		}
@@ -100,22 +117,32 @@ func numberSet(ns []string, asString bool) ([]any, error) {
 
 // stringSet and binarySet return []any: a []string or [][]byte is not a
 // value a record payload can carry through Conduit (structpb).
-func stringSet(ss []string) []any {
+func stringSet(ss []string, o Options) ([]any, error) {
+	// guard: set-refused tests=TestAttrValue_SetsRefused
+	if !o.SetsAsList {
+		return nil, errSet("string set (SS)")
+	}
+
 	out := make([]any, len(ss))
 	for i, s := range ss {
 		out[i] = s
 	}
 
-	return out
+	return out, nil
 }
 
-func binarySet(bs [][]byte) []any {
+func binarySet(bs [][]byte, o Options) ([]any, error) {
+	// guard: set-refused tests=TestAttrValue_SetsRefused
+	if !o.SetsAsList {
+		return nil, errSet("binary set (BS)")
+	}
+
 	out := make([]any, len(bs))
 	for i, b := range bs {
 		out[i] = b
 	}
 
-	return out
+	return out, nil
 }
 
 // fieldPath prefixes an error with the attribute name or list index.

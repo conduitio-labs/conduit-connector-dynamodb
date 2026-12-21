@@ -49,7 +49,7 @@ func NewCombinedIterator(
 	streamsClient *dynamodbstreams.Client,
 	streamArn string,
 	p position.Position,
-	numbersAsString bool,
+	opts Options,
 ) (*CombinedIterator, error) {
 	var err error
 	c := &CombinedIterator{
@@ -71,7 +71,7 @@ func NewCombinedIterator(
 		}
 		p = position.Position{} // always start snapshot from the beginning, so position is nil
 		now := time.Now()
-		c.snapshotIterator, err = NewSnapshotIterator(tableName, pKey, sKey, client, p, numbersAsString)
+		c.snapshotIterator, err = NewSnapshotIterator(tableName, pKey, sKey, client, p, opts)
 		if err != nil {
 			return nil, fmt.Errorf("could not create the snapshot iterator: %w", err)
 		}
@@ -81,12 +81,12 @@ func NewCombinedIterator(
 			Time:              now,
 			AfterSnapshot:     true,
 			SequenceNumberMap: map[string]string{},
-		}, numbersAsString)
+		}, opts)
 		if err != nil {
 			return nil, fmt.Errorf("could not create the CDC iterator: %w", err)
 		}
 	case position.TypeCDC:
-		c.cdcIterator, err = NewCDCIterator(ctx, tableName, pKey, sKey, streamsClient, streamArn, discoveryPollingPeriod, recordsPollingPeriod, p, numbersAsString)
+		c.cdcIterator, err = NewCDCIterator(ctx, tableName, pKey, sKey, streamsClient, streamArn, discoveryPollingPeriod, recordsPollingPeriod, p, opts)
 		if err != nil {
 			return nil, fmt.Errorf("could not create the CDC iterator: %w", err)
 		}
