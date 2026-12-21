@@ -34,6 +34,13 @@ import (
 // a code instead of being encoded with a schema that drops data.
 var ErrPayloadSchema = errors.New("dynamodb.source.payload_schema")
 
+// MetadataAbsentAfter is the metadata key that lists, as a JSON array, the
+// attributes the merged payload schema holds but the after image lacks. Such
+// an attribute decodes as null, the same as a DynamoDB NULL, so a DynamoDB
+// destination reads this list to leave it out of the item instead of writing
+// NULL (an update that removed the attribute).
+const MetadataAbsentAfter = "dynamodb.after.absent"
+
 // attachPayloadSchema gives an update record one payload schema that holds
 // both its images, when they differ in shape.
 //
@@ -54,6 +61,9 @@ var ErrPayloadSchema = errors.New("dynamodb.source.payload_schema")
 // left to the SDK unchanged.
 func (s *Source) attachPayloadSchema(ctx context.Context, rec *opencdc.Record) error {
 	ex := s.config.SourceWithSchemaExtraction
+	// Extraction off is the workaround for refused updates: the record stays
+	// structured and needs nothing from here.
+	// guard: extraction-off-untouched tests=TestAttachPayloadSchema_ExtractionOff
 	if ex.PayloadEnabled == nil || !*ex.PayloadEnabled || ex.SchemaType() != schema.TypeAvro {
 		return nil
 	}
@@ -77,6 +87,29 @@ func (s *Source) attachPayloadSchema(ctx context.Context, rec *opencdc.Record) e
 	sch, err := schema.Create(ctx, schema.TypeAvro, payloadSubject(ex, rec.Metadata), merged)
 	if err != nil {
 		return fmt.Errorf("%w: register the update's payload schema: %w", ErrPayloadSchema, err)
+	}
+
+	absent := make([]string, 0)
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			absent = append(absent, k)
+		}
+	}
+
+	if len(absent) > 0 {
+		sort.Strings(absent)
+
+		b, err := json.Marshal(absent)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrPayloadSchema, err)
+		}
+
+		if rec.Metadata == nil {
+			rec.Metadata = opencdc.Metadata{}
+		}
+
+		// guard: absent-after-marked tests=TestDynamoToDynamo_UpdatesMatchSource
+		rec.Metadata[MetadataAbsentAfter] = string(b)
 	}
 
 	schema.AttachPayloadSchemaToRecord(*rec, sch)
@@ -166,7 +199,7 @@ func mergedPayloadSchema(before, after opencdc.StructuredData) ([]byte, bool, er
 	// absent attribute as nil). The encoder resolves a list or a map only in
 	// a ["null", X] union; in a wider union it fails or changes the value. So
 	// a schema that does not round-trip both images is refused, never used.
-	// guard: merged-schema-round-trips tests=TestMergedPayloadSchema_ListAndMapChangesRefused
+	// guard: merged-schema-round-trips tests=TestMergedPayloadSchema_ListAndMapChangesRefused|TestRoundTrips_ComparesValues
 	for _, img := range []opencdc.StructuredData{before, after} {
 		if !roundTrips(srd, img, out.Fields) {
 			return nil, false, fmt.Errorf("%w: attribute %q changes between a list or map and another type in one "+

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/schema/avro"
@@ -288,5 +289,70 @@ func TestMergedPayloadSchema_ListAndMapToNullHeld(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// roundTrips compares decoded values, not only encode errors: a default that
+// fills an absent attribute is not a round trip.
+func TestRoundTrips_ComparesValues(t *testing.T) {
+	srd, err := avro.Parse([]byte(`{"type":"record","name":"r","fields":[{"name":"x","type":"string","default":"d"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if roundTrips(srd, opencdc.StructuredData{}, []field{{Name: "x"}}) {
+		t.Fatal("an absent attribute decoded as its default counted as a round trip")
+	}
+}
+
+// With payload schema extraction off (the workaround for refused updates),
+// the source attaches no schema and no absent-attribute metadata: the record
+// stays structured, and a removed attribute is simply missing from after.
+func TestAttachPayloadSchema_ExtractionOff(t *testing.T) {
+	s := &Source{}
+	s.config.PayloadEnabled = lang.Ptr(false)
+
+	rec := opencdc.Record{
+		Metadata:  opencdc.Metadata{},
+		Operation: opencdc.OperationUpdate,
+		Payload: opencdc.Change{
+			Before: opencdc.StructuredData{"pk": "a", "w": "b"},
+			After:  opencdc.StructuredData{"pk": "a"},
+		},
+	}
+
+	if err := s.attachPayloadSchema(context.Background(), &rec); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(rec.Metadata) != 0 {
+		t.Fatalf("extraction off: the record carries metadata %v, want none", rec.Metadata)
+	}
+}
+
+// The destination leaves out an attribute the source marked absent from the
+// after image (an update removed it), and writes any other nil as NULL.
+func TestRecordToItem_AbsentAndNull(t *testing.T) {
+	rec := opencdc.Record{
+		Metadata: opencdc.Metadata{MetadataAbsentAfter: `["gone"]`},
+		Payload:  opencdc.Change{After: opencdc.StructuredData{"pk": "a", "gone": nil, "null": nil}},
+	}
+
+	item, err := recordToDynamoDBItem(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := item["gone"]; ok {
+		t.Errorf("the absent attribute was written: %#v", item["gone"])
+	}
+
+	if v, ok := item["null"].(*types.AttributeValueMemberNULL); !ok || !v.Value {
+		t.Errorf("a NULL attribute was written as %#v, want NULL", item["null"])
+	}
+
+	rec.Metadata = opencdc.Metadata{MetadataAbsentAfter: `not json`}
+	if _, err := recordToDynamoDBItem(rec); !errors.Is(err, ErrAbsentMetadata) {
+		t.Errorf("invalid metadata: got %v, want %v", err, ErrAbsentMetadata)
 	}
 }

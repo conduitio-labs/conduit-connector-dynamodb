@@ -16,6 +16,7 @@ package dynamodb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -149,6 +150,32 @@ func extractKey(record opencdc.Record) (map[string]types.AttributeValue, error) 
 	return key, nil
 }
 
+// ErrAbsentMetadata is returned for a record whose dynamodb.after.absent
+// metadata is not a JSON array of attribute names.
+var ErrAbsentMetadata = errors.New("dynamodb.destination.absent_metadata_invalid")
+
+// absentAfter returns the attributes the source marked absent from the after
+// image (MetadataAbsentAfter). A record without the key, such as one from
+// another source, has none: every nil it holds is written as NULL.
+func absentAfter(md opencdc.Metadata) (map[string]struct{}, error) {
+	raw, ok := md[MetadataAbsentAfter]
+	if !ok {
+		return map[string]struct{}{}, nil
+	}
+
+	var names []string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAbsentMetadata, err)
+	}
+
+	out := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		out[n] = struct{}{}
+	}
+
+	return out, nil
+}
+
 // recordToDynamoDBItem converts an opencdc.Record to a DynamoDB attribute value map.
 func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValue, error) {
 	// ensure the payload is structured data
@@ -157,9 +184,23 @@ func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValu
 		return nil, fmt.Errorf("record payload is not structured data")
 	}
 
+	absent, err := absentAfter(record.Metadata)
+	if err != nil {
+		return nil, err
+	}
+
 	// Convert the structured data to a DynamoDB attribute value map
 	item := make(map[string]types.AttributeValue)
 	for k, v := range data {
+		// An attribute the source marked absent from the after image (an
+		// update removed it) decodes as nil; PutItem replaces the whole item,
+		// so leaving it out removes it, as in the source table. Any other nil
+		// is a DynamoDB NULL and is written as NULL.
+		// guard: absent-attribute-omitted tests=TestDynamoToDynamo_UpdatesMatchSource|TestRecordToItem_AbsentAndNull
+		if _, ok := absent[k]; ok && v == nil {
+			continue
+		}
+
 		attrValue, err := convertToAttributeValue(v)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert field %s: %w", k, err)
@@ -225,6 +266,10 @@ func convertToAttributeValue(value interface{}) (types.AttributeValue, error) {
 			listAttr[i] = attrValue
 		}
 		return &types.AttributeValueMemberL{Value: listAttr}, nil
+	case nil:
+		// A DynamoDB NULL. It used to be refused ("unsupported attribute
+		// value type: <nil>"), so an item holding NULL stopped the pipeline.
+		return &types.AttributeValueMemberNULL{Value: true}, nil
 	case map[string]interface{}:
 		mapAttr := make(map[string]types.AttributeValue)
 		for key, val := range v {

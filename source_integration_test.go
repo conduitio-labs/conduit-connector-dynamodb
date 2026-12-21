@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -908,4 +909,105 @@ func TestSource_UpdateListOrMapTypeChange(t *testing.T) {
 	is.True(errors.Is(err, ErrPayloadSchema))
 	is.True(strings.Contains(err.Error(), `attribute "n"`))
 	is.True(strings.Contains(err.Error(), "sdk.schema.extract.payload.enabled: false"))
+}
+
+// getItem reads one item by key.
+func getItem(ctx context.Context, t *testing.T, client *dynamodb.Client, table string, key map[string]types.AttributeValue) map[string]types.AttributeValue {
+	t.Helper()
+
+	out, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(table), Key: key, ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out.Item
+}
+
+// TestDynamoToDynamo_UpdatesMatchSource runs a DynamoDB-to-DynamoDB pipeline
+// through both connectors' SDK middleware, with default settings: after an
+// insert and each update (an attribute added, removed, changed from number to
+// string, set to NULL, and a list set to NULL), the destination item equals
+// the source item. Before, a REMOVE stopped the destination with
+// "unsupported attribute value type: <nil>", and a NULL did too.
+func TestDynamoToDynamo_UpdatesMatchSource(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, srcCfg := prepareSourceIntegrationTest(ctx, t)
+	_, dstCfg := prepareDestinationIntegrationTest(ctx, t)
+
+	key := map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}
+	item := map[string]types.AttributeValue{
+		"v": &types.AttributeValueMemberS{Value: "a"},
+		"n": &types.AttributeValueMemberN{Value: "1"},
+		"l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+	}
+	for k, v := range key {
+		item[k] = v
+	}
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(srcCfg[ConfigTable]), Item: item})
+	is.NoErr(err)
+
+	src := NewSource()
+	defer func() { _ = src.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, srcCfg, src.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(src.Open(ctx, nil))
+
+	dst := NewDestination()
+	defer func() { _ = dst.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, dstCfg, dst.Config(), Connector.NewSpecification().DestinationParams))
+	is.NoErr(dst.Open(ctx))
+
+	step := func(name string) {
+		t.Helper()
+
+		rctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+
+		var rec opencdc.Record
+		for {
+			rec, err = src.Read(rctx)
+			if !errors.Is(err, sdk.ErrBackoffRetry) || rctx.Err() != nil {
+				break
+			}
+		}
+		is.NoErr(err)
+
+		n, err := dst.Write(ctx, []opencdc.Record{rec})
+		if err != nil || n != 1 {
+			t.Fatalf("%s: the destination wrote %d records: %v", name, n, err)
+		}
+
+		want := getItem(ctx, t, client, srcCfg[ConfigTable], key)
+		got := getItem(ctx, t, client, dstCfg[ConfigTable], key)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: the destination item is\n%#v\nthe source item is\n%#v", name, got, want)
+		}
+	}
+
+	step("insert (snapshot)")
+	time.Sleep(time.Second)
+
+	update := func(expr string, values map[string]types.AttributeValue) {
+		_, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName: aws.String(srcCfg[ConfigTable]), Key: key,
+			UpdateExpression: aws.String(expr), ExpressionAttributeValues: values,
+		})
+		is.NoErr(err)
+	}
+
+	update("SET w = :w", map[string]types.AttributeValue{":w": &types.AttributeValueMemberS{Value: "b"}})
+	step("add w")
+
+	update("REMOVE w", nil)
+	step("remove w")
+
+	update("SET n = :n", map[string]types.AttributeValue{":n": &types.AttributeValueMemberS{Value: "one"}})
+	step("n from number to string")
+
+	null := &types.AttributeValueMemberNULL{Value: true}
+	update("SET v = :null, l = :null", map[string]types.AttributeValue{":null": null})
+	step("v and l to NULL")
 }

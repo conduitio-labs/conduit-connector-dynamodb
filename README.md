@@ -49,7 +49,10 @@ When an update adds or removes an attribute, or changes its type, the two images
 payload schema that holds both and attaches it to the record (under the same subject the SDK uses). An attribute
 present in only one image is an optional field (default null), and an attribute whose type changes is a union of
 both types, so nothing is dropped or converted. An Avro record has no "absent" value: an attribute missing from one
-image decodes as `null` there, the same as a DynamoDB `NULL`. A list or map changed to or from `NULL` is held too.
+image decodes as `null` there, the same as a DynamoDB `NULL`. So that a DynamoDB destination can tell them apart, the
+source lists the attributes absent from the `after` image in the record metadata `dynamodb.after.absent` (a JSON
+array of attribute names); the destination leaves those out of the item, so an update that removes an attribute
+removes it in the destination too. A list or map changed to or from `NULL` is held too.
 One update that changes an attribute between a list or map and another type (for example a number to a list, or a
 list to a map) cannot be held by one Avro schema for both images; the source checks that both images round-trip
 exactly and otherwise stops with `dynamodb.source.payload_schema`, naming the attribute. The workaround is
@@ -76,6 +79,14 @@ are always inserted.
 
 > **Note:** Make sure to create the destination table before running the pipeline, the table needs to have the same
 schema as the records that will be sent into it, either from the source, or from a processor.
+
+### NULL and removed attributes
+
+A `null` field is written as a DynamoDB `NULL`. A field listed in the record metadata `dynamodb.after.absent` (set by
+this connector's source when an update removes an attribute) is left out of the item instead, so the item matches
+the source item. Up to v0.4.3 any `null` field stopped the destination with `unsupported attribute value type:
+<nil>`. A processor that renames or moves a listed attribute should update the metadata too; otherwise the
+destination writes `NULL` for it.
 
 ### Numbers
 
