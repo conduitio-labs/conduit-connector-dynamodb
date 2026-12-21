@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-commons/schema/avro"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/conduitio/conduit-connector-sdk/schema"
 	"github.com/google/uuid"
 	"github.com/matryer/is"
 )
@@ -697,4 +699,315 @@ func TestSource_SetsRefusedByDefault(t *testing.T) {
 	rec, err := openSource(ctx, t, listCfg).Read(ctx)
 	is.NoErr(err)
 	is.Equal(rec.Payload.After.(opencdc.StructuredData)["tags"], []any{[]byte{1, 2}})
+}
+
+// readThroughMiddleware reads the next record from src, retrying on
+// backoff, and decodes its payload with the schema the SDK attached.
+func readThroughMiddleware(ctx context.Context, t *testing.T, src sdk.Source) (opencdc.StructuredData, opencdc.StructuredData) {
+	t.Helper()
+
+	rctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	for {
+		rec, err := src.Read(rctx)
+		if errors.Is(err, sdk.ErrBackoffRetry) && rctx.Err() == nil {
+			continue
+		}
+
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+
+		subject, err := rec.Metadata.GetPayloadSchemaSubject()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		version, err := rec.Metadata.GetPayloadSchemaVersion()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sch, err := schema.Get(ctx, subject, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srd, err := sch.Serde()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		decode := func(d opencdc.Data) opencdc.StructuredData {
+			raw, ok := d.(opencdc.RawData)
+			if !ok || raw == nil {
+				return nil
+			}
+
+			var out opencdc.StructuredData
+			if err := srd.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+
+			return out
+		}
+
+		return decode(rec.Payload.Before), decode(rec.Payload.After)
+	}
+}
+
+// TestSource_UpdateAddsAndRemovesAttribute is the regression test for #435:
+// with default settings, an update that adds an attribute stopped the
+// pipeline with "avro: missing required field w", on every restart, and an
+// update that removes one dropped it from the before image without an error.
+// Through the SDK middleware, both updates now arrive with every attribute,
+// for the default settings, numbers.asString and sets.asList.
+func TestSource_UpdateAddsAndRemovesAttribute(t *testing.T) {
+	for _, extra := range []map[string]string{
+		{},
+		{"numbers.asString": "true"},
+		{"sets.asList": "true"},
+	} {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			client, cfg := prepareSourceIntegrationTest(ctx, t)
+			for k, v := range extra {
+				cfg[k] = v
+			}
+
+			key := map[string]types.AttributeValue{
+				PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+				SortKey:      &types.AttributeValueMemberN{Value: "1"},
+			}
+			item := map[string]types.AttributeValue{"v": &types.AttributeValueMemberS{Value: "a"}}
+			for k, v := range key {
+				item[k] = v
+			}
+			_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
+			is.NoErr(err)
+
+			src := NewSource() // NewSource already wraps the middleware
+			defer func() { _ = src.Teardown(context.Background()) }()
+			is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+			is.NoErr(src.Open(ctx, nil))
+
+			_, _ = readThroughMiddleware(ctx, t, src) // snapshot
+			time.Sleep(time.Second)
+
+			update := func(expr string, values map[string]types.AttributeValue) {
+				_, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+					TableName: aws.String(cfg[ConfigTable]), Key: key,
+					UpdateExpression: aws.String(expr), ExpressionAttributeValues: values,
+				})
+				is.NoErr(err)
+			}
+
+			// Add w, and a number n.
+			update("SET w = :w, n = :n", map[string]types.AttributeValue{
+				":w": &types.AttributeValueMemberS{Value: "b"},
+				":n": &types.AttributeValueMemberN{Value: "10"},
+			})
+
+			before, after := readThroughMiddleware(ctx, t, src)
+			is.Equal(before["w"], nil)
+			is.Equal(after["w"], "b")
+			if extra["numbers.asString"] == "true" {
+				is.Equal(after["n"], "10")
+			} else {
+				is.Equal(after["n"], 10.0)
+			}
+
+			// Remove w: the before image keeps it.
+			update("REMOVE w", nil)
+
+			before, after = readThroughMiddleware(ctx, t, src)
+			is.Equal(before["w"], "b")
+			is.Equal(after["w"], nil)
+
+			if extra["sets.asList"] == "true" {
+				// Add a string set.
+				update("SET tags = :t", map[string]types.AttributeValue{
+					":t": &types.AttributeValueMemberSS{Value: []string{"x"}},
+				})
+
+				before, after = readThroughMiddleware(ctx, t, src)
+				is.Equal(before["tags"], nil)
+				is.Equal(after["tags"], []any{"x"})
+			}
+		})
+	}
+}
+
+// TestSource_UpdateListOrMapTypeChange: on LocalStack through the SDK
+// middleware, a list changed to NULL and a map changed to NULL arrive with
+// both images; a number changed to a list, which one Avro schema cannot hold
+// for both images, stops the read with dynamodb.source.payload_schema naming
+// the attribute and the workaround, instead of an uncoded encoder error.
+func TestSource_UpdateListOrMapTypeChange(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := prepareSourceIntegrationTest(ctx, t)
+
+	key := map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}
+	item := map[string]types.AttributeValue{
+		"l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+		"m": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{"k": &types.AttributeValueMemberS{Value: "s"}}},
+		"n": &types.AttributeValueMemberN{Value: "1"},
+	}
+	for k, v := range key {
+		item[k] = v
+	}
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
+	is.NoErr(err)
+
+	src := NewSource()
+	defer func() { _ = src.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(src.Open(ctx, nil))
+
+	_, _ = readThroughMiddleware(ctx, t, src) // snapshot
+	time.Sleep(time.Second)
+
+	null := &types.AttributeValueMemberNULL{Value: true}
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(cfg[ConfigTable]), Key: key,
+		UpdateExpression:          aws.String("SET l = :null, m = :null"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":null": null},
+	})
+	is.NoErr(err)
+
+	before, after := readThroughMiddleware(ctx, t, src)
+	is.Equal(before["l"], []any{"s"})
+	is.Equal(before["m"], map[string]any{"k": "s"})
+	is.Equal(after["l"], nil)
+	is.Equal(after["m"], nil)
+
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(cfg[ConfigTable]), Key: key,
+		UpdateExpression: aws.String("SET n = :l"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+		},
+	})
+	is.NoErr(err)
+
+	rctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	for {
+		_, err = src.Read(rctx)
+		if !errors.Is(err, sdk.ErrBackoffRetry) || rctx.Err() != nil {
+			break
+		}
+	}
+
+	is.True(errors.Is(err, ErrPayloadSchema))
+	is.True(strings.Contains(err.Error(), `attribute "n"`))
+	is.True(strings.Contains(err.Error(), "sdk.schema.extract.payload.enabled: false"))
+}
+
+// getItem reads one item by key.
+func getItem(ctx context.Context, t *testing.T, client *dynamodb.Client, table string, key map[string]types.AttributeValue) map[string]types.AttributeValue {
+	t.Helper()
+
+	out, err := client.GetItem(ctx, &dynamodb.GetItemInput{TableName: aws.String(table), Key: key, ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out.Item
+}
+
+// TestDynamoToDynamo_UpdatesMatchSource runs a DynamoDB-to-DynamoDB pipeline
+// through both connectors' SDK middleware, with default settings: after an
+// insert and each update (an attribute added, removed, changed from number to
+// string, set to NULL, and a list set to NULL), the destination item equals
+// the source item. Before, a REMOVE stopped the destination with
+// "unsupported attribute value type: <nil>", and a NULL did too.
+func TestDynamoToDynamo_UpdatesMatchSource(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, srcCfg := prepareSourceIntegrationTest(ctx, t)
+	_, dstCfg := prepareDestinationIntegrationTest(ctx, t)
+
+	key := map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}
+	item := map[string]types.AttributeValue{
+		"v": &types.AttributeValueMemberS{Value: "a"},
+		"n": &types.AttributeValueMemberN{Value: "1"},
+		"l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+	}
+	for k, v := range key {
+		item[k] = v
+	}
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(srcCfg[ConfigTable]), Item: item})
+	is.NoErr(err)
+
+	src := NewSource()
+	defer func() { _ = src.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, srcCfg, src.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(src.Open(ctx, nil))
+
+	dst := NewDestination()
+	defer func() { _ = dst.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, dstCfg, dst.Config(), Connector.NewSpecification().DestinationParams))
+	is.NoErr(dst.Open(ctx))
+
+	step := func(name string) {
+		t.Helper()
+
+		rctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+
+		var rec opencdc.Record
+		for {
+			rec, err = src.Read(rctx)
+			if !errors.Is(err, sdk.ErrBackoffRetry) || rctx.Err() != nil {
+				break
+			}
+		}
+		is.NoErr(err)
+
+		n, err := dst.Write(ctx, []opencdc.Record{rec})
+		if err != nil || n != 1 {
+			t.Fatalf("%s: the destination wrote %d records: %v", name, n, err)
+		}
+
+		want := getItem(ctx, t, client, srcCfg[ConfigTable], key)
+		got := getItem(ctx, t, client, dstCfg[ConfigTable], key)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: the destination item is\n%#v\nthe source item is\n%#v", name, got, want)
+		}
+	}
+
+	step("insert (snapshot)")
+	time.Sleep(time.Second)
+
+	update := func(expr string, values map[string]types.AttributeValue) {
+		_, err := client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName: aws.String(srcCfg[ConfigTable]), Key: key,
+			UpdateExpression: aws.String(expr), ExpressionAttributeValues: values,
+		})
+		is.NoErr(err)
+	}
+
+	update("SET w = :w", map[string]types.AttributeValue{":w": &types.AttributeValueMemberS{Value: "b"}})
+	step("add w")
+
+	update("REMOVE w", nil)
+	step("remove w")
+
+	update("SET n = :n", map[string]types.AttributeValue{":n": &types.AttributeValueMemberS{Value: "one"}})
+	step("n from number to string")
+
+	null := &types.AttributeValueMemberNULL{Value: true}
+	update("SET v = :null, l = :null", map[string]types.AttributeValue{":null": null})
+	step("v and l to NULL")
 }

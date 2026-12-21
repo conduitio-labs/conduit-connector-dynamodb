@@ -16,9 +16,11 @@ package dynamodb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -149,6 +151,58 @@ func extractKey(record opencdc.Record) (map[string]types.AttributeValue, error) 
 	return key, nil
 }
 
+// ErrAbsentMetadata is returned for a record whose dynamodb.after.absent
+// metadata is not a JSON array of attribute names.
+var ErrAbsentMetadata = errors.New("dynamodb.destination.absent_metadata_invalid")
+
+// ErrAbsentMetadataStale is returned for a record whose dynamodb.after.absent
+// list names an attribute that is not in the payload. From this connector's
+// source a listed attribute is always in the payload (as nil), so a missing
+// one means a processor renamed, moved or dropped it without updating the
+// list, and the nil it left under another name would be written as NULL.
+var ErrAbsentMetadataStale = errors.New("dynamodb.destination.absent_metadata_stale")
+
+// absentAfter returns the attributes the source marked absent from the after
+// image (MetadataAbsentAfter). A record without the key, such as one from
+// another source, has none: every nil it holds is written as NULL.
+func absentAfter(md opencdc.Metadata) (map[string]struct{}, error) {
+	raw, ok := md[MetadataAbsentAfter]
+	if !ok {
+		return map[string]struct{}{}, nil
+	}
+
+	var names []string
+	if err := json.Unmarshal([]byte(raw), &names); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrAbsentMetadata, err)
+	}
+
+	out := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		out[n] = struct{}{}
+	}
+
+	return out, nil
+}
+
+// staleAbsent returns the first listed attribute (in name order) missing from
+// the payload, or "".
+func staleAbsent(absent map[string]struct{}, data opencdc.StructuredData) string {
+	names := make([]string, 0, len(absent))
+	for n := range absent {
+		if _, ok := data[n]; !ok {
+			names = append(names, n)
+		}
+	}
+
+	if len(names) == 0 {
+		return ""
+	}
+
+	sort.Strings(names)
+
+	return names[0]
+}
+
 // recordToDynamoDBItem converts an opencdc.Record to a DynamoDB attribute value map.
 func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValue, error) {
 	// ensure the payload is structured data
@@ -157,9 +211,33 @@ func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValu
 		return nil, fmt.Errorf("record payload is not structured data")
 	}
 
+	absent, err := absentAfter(record.Metadata)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fail closed on a stale list instead of writing NULL for a renamed
+	// attribute.
+	// guard: absent-metadata-stale tests=TestRecordToItem_AbsentAndNull|TestRecordToItem_RenamedAbsentAttributeRefused
+	if n := staleAbsent(absent, data); n != "" {
+		return nil, fmt.Errorf("%w: attribute %q is listed in %s but not in the payload; a processor renamed, moved "+
+			"or dropped it without updating the metadata. Update or drop %s in that processor, or set "+
+			"sdk.schema.extract.payload.enabled: false on the source", ErrAbsentMetadataStale, n,
+			MetadataAbsentAfter, MetadataAbsentAfter)
+	}
+
 	// Convert the structured data to a DynamoDB attribute value map
 	item := make(map[string]types.AttributeValue)
 	for k, v := range data {
+		// An attribute the source marked absent from the after image (an
+		// update removed it) decodes as nil; PutItem replaces the whole item,
+		// so leaving it out removes it, as in the source table. Any other nil
+		// is a DynamoDB NULL and is written as NULL.
+		// guard: absent-attribute-omitted tests=TestDynamoToDynamo_UpdatesMatchSource|TestRecordToItem_AbsentAndNull
+		if _, ok := absent[k]; ok && v == nil {
+			continue
+		}
+
 		attrValue, err := convertToAttributeValue(v)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert field %s: %w", k, err)
@@ -225,6 +303,10 @@ func convertToAttributeValue(value interface{}) (types.AttributeValue, error) {
 			listAttr[i] = attrValue
 		}
 		return &types.AttributeValueMemberL{Value: listAttr}, nil
+	case nil:
+		// A DynamoDB NULL. It used to be refused ("unsupported attribute
+		// value type: <nil>"), so an item holding NULL stopped the pipeline.
+		return &types.AttributeValueMemberNULL{Value: true}, nil
 	case map[string]interface{}:
 		mapAttr := make(map[string]types.AttributeValue)
 		for key, val := range v {

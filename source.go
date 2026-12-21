@@ -189,6 +189,11 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	if err != nil {
 		return opencdc.Record{}, fmt.Errorf("error getting next record: %w", err)
 	}
+
+	if err := s.attachPayloadSchema(ctx, &r); err != nil {
+		return opencdc.Record{}, err
+	}
+
 	return r, nil
 }
 
