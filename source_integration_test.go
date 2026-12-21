@@ -787,7 +787,7 @@ func TestSource_UpdateAddsAndRemovesAttribute(t *testing.T) {
 			_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
 			is.NoErr(err)
 
-			src := sdk.SourceWithMiddleware(NewSource())
+			src := NewSource() // NewSource already wraps the middleware
 			defer func() { _ = src.Teardown(context.Background()) }()
 			is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
 			is.NoErr(src.Open(ctx, nil))
@@ -837,4 +837,75 @@ func TestSource_UpdateAddsAndRemovesAttribute(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSource_UpdateListOrMapTypeChange: on LocalStack through the SDK
+// middleware, a list changed to NULL and a map changed to NULL arrive with
+// both images; a number changed to a list, which one Avro schema cannot hold
+// for both images, stops the read with dynamodb.source.payload_schema naming
+// the attribute and the workaround, instead of an uncoded encoder error.
+func TestSource_UpdateListOrMapTypeChange(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	client, cfg := prepareSourceIntegrationTest(ctx, t)
+
+	key := map[string]types.AttributeValue{
+		PartitionKey: &types.AttributeValueMemberS{Value: "pkey1"},
+		SortKey:      &types.AttributeValueMemberN{Value: "1"},
+	}
+	item := map[string]types.AttributeValue{
+		"l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+		"m": &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{"k": &types.AttributeValueMemberS{Value: "s"}}},
+		"n": &types.AttributeValueMemberN{Value: "1"},
+	}
+	for k, v := range key {
+		item[k] = v
+	}
+	_, err := client.PutItem(ctx, &dynamodb.PutItemInput{TableName: aws.String(cfg[ConfigTable]), Item: item})
+	is.NoErr(err)
+
+	src := NewSource()
+	defer func() { _ = src.Teardown(context.Background()) }()
+	is.NoErr(sdk.Util.ParseConfig(ctx, cfg, src.Config(), Connector.NewSpecification().SourceParams))
+	is.NoErr(src.Open(ctx, nil))
+
+	_, _ = readThroughMiddleware(ctx, t, src) // snapshot
+	time.Sleep(time.Second)
+
+	null := &types.AttributeValueMemberNULL{Value: true}
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(cfg[ConfigTable]), Key: key,
+		UpdateExpression:          aws.String("SET l = :null, m = :null"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":null": null},
+	})
+	is.NoErr(err)
+
+	before, after := readThroughMiddleware(ctx, t, src)
+	is.Equal(before["l"], []any{"s"})
+	is.Equal(before["m"], map[string]any{"k": "s"})
+	is.Equal(after["l"], nil)
+	is.Equal(after["m"], nil)
+
+	_, err = client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(cfg[ConfigTable]), Key: key,
+		UpdateExpression: aws.String("SET n = :l"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":l": &types.AttributeValueMemberL{Value: []types.AttributeValue{&types.AttributeValueMemberS{Value: "s"}}},
+		},
+	})
+	is.NoErr(err)
+
+	rctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	for {
+		_, err = src.Read(rctx)
+		if !errors.Is(err, sdk.ErrBackoffRetry) || rctx.Err() != nil {
+			break
+		}
+	}
+
+	is.True(errors.Is(err, ErrPayloadSchema))
+	is.True(strings.Contains(err.Error(), `attribute "n"`))
+	is.True(strings.Contains(err.Error(), "sdk.schema.extract.payload.enabled: false"))
 }

@@ -37,9 +37,13 @@ specification:
     payload schema that holds both and attaches it to the record (under the same subject the SDK uses). An attribute
     present in only one image is an optional field (default null), and an attribute whose type changes is a union of
     both types, so nothing is dropped or converted. An Avro record has no "absent" value: an attribute missing from one
-    image decodes as `null` there, the same as a DynamoDB `NULL`. Up to v0.4.3 an update that added an attribute stopped
-    the pipeline with `avro: missing required field`, on every restart, and an update that removed one dropped it from
-    the `before` image without an error (#435).
+    image decodes as `null` there, the same as a DynamoDB `NULL`. A list or map changed to or from `NULL` is held too.
+    One update that changes an attribute between a list or map and another type (for example a number to a list, or a
+    list to a map) cannot be held by one Avro schema for both images; the source checks that both images round-trip
+    exactly and otherwise stops with `dynamodb.source.payload_schema`, naming the attribute. The workaround is
+    `sdk.schema.extract.payload.enabled: false`, which delivers such updates with both images complete and no payload
+    schema. Up to v0.4.3 an update that added an attribute stopped the pipeline with `avro: missing required field`, on
+    every restart, and an update that removed one dropped it from the `before` image without an error (#435).
 
     **Breaking change (v0.5.0).** Up to v0.4.3 numbers arrived as strings, an item holding a set (`NS`, `SS`, `BS`)
     failed at the plugin boundary, and unknown types arrived as the string `<unknown>`. Numeric partition and sort keys
