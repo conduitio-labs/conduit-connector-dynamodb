@@ -73,8 +73,9 @@ specification:
     A `null` field is written as a DynamoDB `NULL`. A field listed in the record metadata `dynamodb.after.absent` (set by
     this connector's source when an update removes an attribute) is left out of the item instead, so the item matches
     the source item. Up to v0.4.3 any `null` field stopped the destination with `unsupported attribute value type:
-    <nil>`. A processor that renames or moves a listed attribute should update the metadata too; otherwise the
-    destination writes `NULL` for it.
+    <nil>`. A listed attribute that holds a value is written; the list never deletes a value. A processor that renames,
+    moves or drops a listed attribute must update the metadata too; otherwise the destination stops with
+    `dynamodb.destination.absent_metadata_stale`, naming the attribute.
 
     ### Numbers
 

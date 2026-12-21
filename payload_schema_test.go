@@ -351,8 +351,46 @@ func TestRecordToItem_AbsentAndNull(t *testing.T) {
 		t.Errorf("a NULL attribute was written as %#v, want NULL", item["null"])
 	}
 
+	// A listed attribute that holds a value is written: the list never
+	// deletes a value.
+	withValue := opencdc.Record{
+		Metadata: opencdc.Metadata{MetadataAbsentAfter: `["x"]`},
+		Payload:  opencdc.Change{After: opencdc.StructuredData{"pk": "a", "x": "v"}},
+	}
+
+	item, err = recordToDynamoDBItem(withValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if v, ok := item["x"].(*types.AttributeValueMemberS); !ok || v.Value != "v" {
+		t.Errorf("a listed attribute with a value was written as %#v, want S \"v\"", item["x"])
+	}
+
 	rec.Metadata = opencdc.Metadata{MetadataAbsentAfter: `not json`}
 	if _, err := recordToDynamoDBItem(rec); !errors.Is(err, ErrAbsentMetadata) {
 		t.Errorf("invalid metadata: got %v, want %v", err, ErrAbsentMetadata)
+	}
+}
+
+// TestRecordToItem_RenamedAbsentAttributeRefused: a processor renamed a
+// removed attribute (old to new) and left dynamodb.after.absent naming old.
+// The nil now under new would be written as NULL, a silently changed item, so
+// the destination stops with a code naming the attribute and the remedy.
+func TestRecordToItem_RenamedAbsentAttributeRefused(t *testing.T) {
+	rec := opencdc.Record{
+		Metadata: opencdc.Metadata{MetadataAbsentAfter: `["old"]`},
+		Payload:  opencdc.Change{After: opencdc.StructuredData{"pk": "a", "new": nil}},
+	}
+
+	_, err := recordToDynamoDBItem(rec)
+	if !errors.Is(err, ErrAbsentMetadataStale) {
+		t.Fatalf("got %v, want %v", err, ErrAbsentMetadataStale)
+	}
+
+	for _, want := range []string{`attribute "old"`, "sdk.schema.extract.payload.enabled: false"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error %q does not name %s", err, want)
+		}
 	}
 }

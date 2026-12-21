@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -154,6 +155,13 @@ func extractKey(record opencdc.Record) (map[string]types.AttributeValue, error) 
 // metadata is not a JSON array of attribute names.
 var ErrAbsentMetadata = errors.New("dynamodb.destination.absent_metadata_invalid")
 
+// ErrAbsentMetadataStale is returned for a record whose dynamodb.after.absent
+// list names an attribute that is not in the payload. From this connector's
+// source a listed attribute is always in the payload (as nil), so a missing
+// one means a processor renamed, moved or dropped it without updating the
+// list, and the nil it left under another name would be written as NULL.
+var ErrAbsentMetadataStale = errors.New("dynamodb.destination.absent_metadata_stale")
+
 // absentAfter returns the attributes the source marked absent from the after
 // image (MetadataAbsentAfter). A record without the key, such as one from
 // another source, has none: every nil it holds is written as NULL.
@@ -176,6 +184,25 @@ func absentAfter(md opencdc.Metadata) (map[string]struct{}, error) {
 	return out, nil
 }
 
+// staleAbsent returns the first listed attribute (in name order) missing from
+// the payload, or "".
+func staleAbsent(absent map[string]struct{}, data opencdc.StructuredData) string {
+	names := make([]string, 0, len(absent))
+	for n := range absent {
+		if _, ok := data[n]; !ok {
+			names = append(names, n)
+		}
+	}
+
+	if len(names) == 0 {
+		return ""
+	}
+
+	sort.Strings(names)
+
+	return names[0]
+}
+
 // recordToDynamoDBItem converts an opencdc.Record to a DynamoDB attribute value map.
 func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValue, error) {
 	// ensure the payload is structured data
@@ -187,6 +214,16 @@ func recordToDynamoDBItem(record opencdc.Record) (map[string]types.AttributeValu
 	absent, err := absentAfter(record.Metadata)
 	if err != nil {
 		return nil, err
+	}
+
+	// Fail closed on a stale list instead of writing NULL for a renamed
+	// attribute.
+	// guard: absent-metadata-stale tests=TestRecordToItem_AbsentAndNull|TestRecordToItem_RenamedAbsentAttributeRefused
+	if n := staleAbsent(absent, data); n != "" {
+		return nil, fmt.Errorf("%w: attribute %q is listed in %s but not in the payload; a processor renamed, moved "+
+			"or dropped it without updating the metadata. Update or drop %s in that processor, or set "+
+			"sdk.schema.extract.payload.enabled: false on the source", ErrAbsentMetadataStale, n,
+			MetadataAbsentAfter, MetadataAbsentAfter)
 	}
 
 	// Convert the structured data to a DynamoDB attribute value map
