@@ -36,6 +36,18 @@ are always inserted.
 
 > **Note:** Make sure to create the destination table before running the pipeline, the table needs to have the same
 schema as the records that will be sent into it, either from the source, or from a processor.
+
+### Numbers
+
+Floats are written with the shortest decimal that reads back as the same float, as AWS's own marshaller writes them,
+so no digit is lost. `-0` is stored as `0` (DynamoDB has no negative zero). A float that DynamoDB cannot store, NaN,
+an infinity, or a magnitude outside 1E-130 to below 1E+126, is refused with `dynamodb.destination.number_not_representable`;
+the error names the field path, not the value. The record is not written or acknowledged, and the pipeline's error
+policy decides what happens next. Fix it upstream (for example with a processor that drops or clamps the field).
+
+Versions up to v0.4.3 wrote floats with 6 decimal places: digits after the sixth were cut, magnitudes below about
+5e-7 were written as `0`, and an item with a float key could sit under the wrong key. Repair needs a full re-sync,
+plus deleting items written under truncated keys.
 <!-- /readmegen:description -->
 
 ## Source Configuration Parameters
