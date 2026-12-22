@@ -98,7 +98,10 @@ func (c *CDCIterator) HasNext(_ context.Context) bool {
 }
 
 func (c *CDCIterator) Next(ctx context.Context) (opencdc.Record, error) {
-	if len(c.cache) == 0 {
+	c.cacheLock.Lock()
+	empty := len(c.cache) == 0
+	c.cacheLock.Unlock()
+	if empty {
 		select {
 		case <-c.tomb.Dead():
 			return opencdc.Record{}, fmt.Errorf("tomb closed: %w", c.tomb.Err())

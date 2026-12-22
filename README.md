@@ -188,7 +188,8 @@ pipelines:
           # Type: bool
           # Required: no
           skipSnapshot: "false"
-          # Maximum delay before an incomplete batch is read from the source.
+          # Maximum delay before an incomplete batch is read from the source. 0
+          # returns what is already queued without waiting.
           # Type: duration
           # Required: no
           sdk.batch.delay: "0"
@@ -314,7 +315,7 @@ pipelines:
           sdk.rate.perSecond: "0"
           # The format of the output record. See the Conduit documentation for a
           # full list of supported formats
-          # (https://conduit.io/docs/using/connectors/configuration-parameters/output-format).
+          # (https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format).
           # Type: string
           # Required: no
           sdk.record.format: "opencdc/json"
